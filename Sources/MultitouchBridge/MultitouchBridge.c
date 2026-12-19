@@ -1,6 +1,7 @@
 #include "MultitouchBridge.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
+#include <stdatomic.h>
 
 // Layout of a contact as reported by MultitouchSupport.framework (private, but stable for years).
 typedef struct { float x, y; } MTPoint;
@@ -27,14 +28,15 @@ static void (*pMTUnregisterContactFrameCallback)(MTDeviceRef, MTContactCallback)
 static void (*pMTDeviceStart)(MTDeviceRef, int);
 static void (*pMTDeviceStop)(MTDeviceRef);
 
-static MTBFrameHandler gHandler;
+static _Atomic(MTBFrameHandler) gHandler;
 static CFMutableArrayRef gDevices;
 
 #define MAX_TOUCHES 16
 
 static int contactCallback(MTDeviceRef device, MTTouch *touches, int count, double timestamp, int frame) {
     (void)device; (void)frame;
-    if (!gHandler) return 0;
+    MTBFrameHandler handler = atomic_load(&gHandler);
+    if (!handler) return 0;
     float xs[MAX_TOUCHES], ys[MAX_TOUCHES];
     int ids[MAX_TOUCHES];
     int n = 0;
@@ -46,7 +48,7 @@ static int contactCallback(MTDeviceRef device, MTTouch *touches, int count, doub
         ids[n] = touches[i].identifier;
         n++;
     }
-    gHandler(n, xs, ys, ids, timestamp);
+    handler(n, xs, ys, ids, timestamp);
     return 0;
 }
 
@@ -61,7 +63,7 @@ int mtb_start(MTBFrameHandler handler) {
     pMTDeviceStop = dlsym(lib, "MTDeviceStop");
     if (!pMTDeviceCreateList || !pMTRegisterContactFrameCallback || !pMTDeviceStart) return -1;
 
-    gHandler = handler;
+    atomic_store(&gHandler, handler);
     gDevices = pMTDeviceCreateList();
     if (!gDevices) return 0;
     CFIndex count = CFArrayGetCount(gDevices);
@@ -74,6 +76,7 @@ int mtb_start(MTBFrameHandler handler) {
 }
 
 void mtb_stop(void) {
+    atomic_store(&gHandler, NULL);
     if (!gDevices) return;
     CFIndex count = CFArrayGetCount(gDevices);
     for (CFIndex i = 0; i < count; i++) {
@@ -83,5 +86,4 @@ void mtb_stop(void) {
     }
     CFRelease(gDevices);
     gDevices = NULL;
-    gHandler = NULL;
 }

@@ -71,6 +71,10 @@ final class Preferences {
     static let shared = Preferences()
     private let defaults = UserDefaults.standard
 
+    var language: LaunchLanguage {
+        didSet { language.save(to: defaults) }
+    }
+
     var hotKey: HotKeyCombo {
         didSet {
             defaults.set(Int(hotKey.keyCode), forKey: "hotKeyCode")
@@ -79,32 +83,63 @@ final class Preferences {
     }
     var hotCorner: ScreenCorner { didSet { defaults.set(hotCorner.rawValue, forKey: "hotCorner") } }
     var pinchEnabled: Bool { didSet { defaults.set(pinchEnabled, forKey: "pinchEnabled") } }
+    var spreadToClose: Bool { didSet { defaults.set(spreadToClose, forKey: "spreadToClose") } }
     var pinchFingers: Int { didSet { defaults.set(pinchFingers, forKey: "pinchFingers") } }
     var autoGrid: Bool { didSet { defaults.set(autoGrid, forKey: "autoGrid") } }
     var columns: Int { didSet { defaults.set(columns, forKey: "columns") } }
     var rows: Int { didSet { defaults.set(rows, forKey: "rows") } }
-    var iconSize: Double { didSet { defaults.set(iconSize, forKey: "iconSize") } }
+    var iconSize: Int { didSet { defaults.set(iconSize, forKey: "iconSize") } }
+    var horizontalSpacing: Int { didSet { defaults.set(horizontalSpacing, forKey: "horizontalSpacing") } }
+    var verticalSpacing: Int { didSet { defaults.set(verticalSpacing, forKey: "verticalSpacing") } }
+    var labelSize: Int { didSet { defaults.set(labelSize, forKey: "labelSize") } }
+    var backgroundBlur: Int { didSet { defaults.set(backgroundBlur, forKey: "backgroundBlur") } }
+    var backgroundDim: Int { didSet { defaults.set(backgroundDim, forKey: "backgroundDim") } }
+
+    func restoreAppearance() {
+        autoGrid = true
+        columns = 7
+        rows = 5
+        iconSize = 0
+        horizontalSpacing = 0
+        verticalSpacing = 0
+        labelSize = 13
+        backgroundBlur = 32
+        backgroundDim = 25
+    }
 
     private init() {
+        language = LaunchLanguage.load(from: defaults)
         defaults.register(defaults: [
             "hotKeyCode": Int(HotKeyCombo.default.keyCode),
             "hotKeyModifiers": Int(HotKeyCombo.default.modifiers.rawValue),
             "hotCorner": ScreenCorner.none.rawValue,
             "pinchEnabled": false,
+            "spreadToClose": false,
             "pinchFingers": 4,
             "autoGrid": true,
             "columns": 7,
             "rows": 5,
-            "iconSize": 88.0,
+            "iconSize": 0,
+            "horizontalSpacing": 0,
+            "verticalSpacing": 0,
+            "labelSize": 13,
+            "backgroundBlur": 32,
+            "backgroundDim": 25,
         ])
         hotKey = HotKeyCombo(keyCode: UInt32(defaults.integer(forKey: "hotKeyCode")),
                              modifiers: NSEvent.ModifierFlags(rawValue: UInt(defaults.integer(forKey: "hotKeyModifiers"))))
         hotCorner = ScreenCorner(rawValue: defaults.string(forKey: "hotCorner") ?? "") ?? .none
         pinchEnabled = defaults.bool(forKey: "pinchEnabled")
+        spreadToClose = defaults.bool(forKey: "spreadToClose")
         pinchFingers = defaults.integer(forKey: "pinchFingers")
         autoGrid = defaults.bool(forKey: "autoGrid")
         columns = defaults.integer(forKey: "columns")
         rows = defaults.integer(forKey: "rows")
-        iconSize = defaults.double(forKey: "iconSize")
+        iconSize = defaults.integer(forKey: "iconSize")
+        horizontalSpacing = defaults.integer(forKey: "horizontalSpacing")
+        verticalSpacing = defaults.integer(forKey: "verticalSpacing")
+        labelSize = defaults.integer(forKey: "labelSize")
+        backgroundBlur = defaults.integer(forKey: "backgroundBlur")
+        backgroundDim = defaults.integer(forKey: "backgroundDim")
     }
 }

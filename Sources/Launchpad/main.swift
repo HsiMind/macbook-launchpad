@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.openSettings = { [weak self] in self?.showSettings() }
         applyPreferences()
         observePreferences()
+        observeLanguage()
 
         // Stay out of the way when started at login; otherwise open right away.
         let event = NSAppleEventManager.shared().currentAppleEvent
@@ -39,7 +40,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
-        launcher.hide()
+        launcher.lostFocus()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        launcher.regainedFocus()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -50,10 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let prefs = Preferences.shared
         hotKey.register(prefs.hotKey)
         hotCorner.update(prefs.hotCorner)
+        launcher.handlePinch(.ended(commit: false))
         if prefs.pinchEnabled {
-            let devices = PinchDetector.start(fingers: prefs.pinchFingers) { [weak self] in
-                guard let self, !self.launcher.isVisible else { return }
-                self.launcher.show()
+            let devices = PinchDetector.start(fingers: prefs.pinchFingers) { [weak self] event in
+                self?.launcher.handlePinch(event)
             }
             if devices <= 0 { NSLog("Pinch gesture unavailable (devices: \(devices))") }
         } else {
@@ -73,6 +78,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func observeLanguage() {
+        withObservationTracking {
+            _ = Preferences.shared.language
+        } onChange: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.observeLanguage()
+                NSApp.mainMenu = self.makeMenu()
+                self.settingsWindow?.title = L("Launch Settings")
+            }
+        }
+    }
+
     // MARK: Windows & menu
 
     @objc func showSettings() {
@@ -80,7 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 520),
                                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
-            window.title = "Launch Settings"
+            window.title = L("Launch Settings")
             window.titlebarAppearsTransparent = true
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: SettingsView(store: store, hotKey: hotKey))
@@ -98,28 +116,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         main.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Launch", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: L("About Launch"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
-        appMenu.addItem(withTitle: "Show Launch", action: #selector(showLauncher), keyEquivalent: "l")
+        appMenu.addItem(withTitle: L("Settings…"), action: #selector(showSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: L("Show Launch"), action: #selector(showLauncher), keyEquivalent: "l")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide Launch", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "Quit Launch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: L("Hide Launch"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: L("Quit Launch"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
         main.addItem(editItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editMenu = NSMenu(title: L("Edit"))
+        editMenu.addItem(withTitle: L("Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L("Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L("Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L("Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
 
         let windowItem = NSMenuItem()
         main.addItem(windowItem)
-        let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let windowMenu = NSMenu(title: L("Window"))
+        windowMenu.addItem(withTitle: L("Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowItem.submenu = windowMenu
         return main
     }

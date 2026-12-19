@@ -3,6 +3,22 @@ import SwiftUI
 import Carbon.HIToolbox
 import UniformTypeIdentifiers
 
+@MainActor @Observable
+private final class PinchPresentation {
+    var amount: CGFloat = 1
+}
+
+private struct InteractiveGrid: View {
+    let store: LaunchpadStore
+    let pinch: PinchPresentation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        LaunchpadView(store: store)
+            .scaleEffect(reduceMotion ? 1 : 1 + 0.18 * (1 - pinch.amount))
+    }
+}
+
 final class LauncherPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -13,14 +29,21 @@ final class LauncherPanel: NSPanel {
 final class LauncherController {
     let store: LaunchpadStore
     private let panel: LauncherPanel
+    private let pinch = PinchPresentation()
+    private var openingPinch: Bool?
+    private let wallpaper = DesktopWallpaper()
     private var monitors: [Any] = []
-    private var swipeAccum: CGFloat = 0
-    private var swipeAxisHorizontal: Bool?
+    private var motion = PageMotion()
+    private var focusCheck: Task<Void, Never>?
+    private var focusGeneration = 0
+    private var wheelEnd: Task<Void, Never>?
+    private var transition = 0
     private var lastWheelPage = Date.distantPast
     private var hiding = false
     private var optionJiggle = false
 
-    var isVisible: Bool { panel.isVisible && !hiding }
+    private var presented: Bool { panel.isVisible && !hiding }
+    var isVisible: Bool { presented && panel.isOnActiveSpace }
 
     init(store: LaunchpadStore) {
         self.store = store
@@ -28,7 +51,7 @@ final class LauncherController {
                               backing: .buffered, defer: false)
         // Sit just under the Dock so it stays visible, like the original Launchpad.
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) - 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -36,54 +59,141 @@ final class LauncherController {
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
 
-        panel.contentView = Self.blurredHost(LaunchpadView(store: store))
+        let host = NSHostingView(rootView: InteractiveGrid(store: store, pinch: pinch)
+            .background { LauncherBackdrop(wallpaper: wallpaper) })
+        host.sizingOptions = []
+        host.safeAreaRegions = []
+        panel.contentView = host
 
+        store.cancelPaging = { [weak self] in self?.resetPaging() }
         store.dismiss = { [weak self] in self?.hide() }
         store.chooseApps = { [weak self] in self?.chooseApps() }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged),
+            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
 
     func toggle() { isVisible ? hide() : show() }
 
+    private func resetPaging() {
+        wheelEnd?.cancel()
+        motion = PageMotion()
+        store.swipeOffset = 0
+    }
+
+    private func resetInput() {
+        resetPaging()
+        optionJiggle = false
+        store.cancelDrag()
+        store.isEditing = false
+    }
+
+    // Spaces can report deactivation before the window changes Spaces. Leave the
+    // panel on its desktop instead of fading it while WindowServer slides it away.
+    func lostFocus() {
+        guard presented else { return }
+        resetInput()
+        focusCheck?.cancel()
+        let generation = focusGeneration
+        focusCheck = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self, generation == self.focusGeneration,
+                  self.isVisible, !NSApp.isActive else { return }
+            self.hide()
+        }
+    }
+
+    @objc private func spaceChanged() {
+        handlePinch(.ended(commit: false))
+        guard presented else { return }
+        focusGeneration += 1
+        focusCheck?.cancel()
+        resetInput()
+        if panel.isOnActiveSpace {
+            if let screen = panel.screen { wallpaper.refresh(for: screen) }
+            panel.makeKey()
+        }
+    }
+
+    func regainedFocus() {
+        focusCheck?.cancel()
+        if isVisible { panel.makeKey() }
+    }
+
     /// Sizes the window and the grid for a screen. Called on open and whenever displays change.
     private func fit(to screen: NSScreen) {
         panel.setFrame(screen.frame, display: true)
-        // The menu bar auto-hides while open, so only the camera notch (if any) limits the top.
-        // Measure the Dock before our presentation options hide it, and keep at least that much room.
-        let dock = max(screen.visibleFrame.minY - screen.frame.minY, store.screenInsets.bottom)
-        store.screenInsets = EdgeInsets(top: screen.safeAreaInsets.top, leading: 0, bottom: dock, trailing: 0)
+        // Keep the Dock and menu bar in their system-selected positions. Only the
+        // backdrop extends under them. Derive fresh insets when changing screens.
+        let frame = screen.frame, visible = screen.visibleFrame, safe = screen.safeAreaInsets
+        store.screenInsets = EdgeInsets(
+            top: max(safe.top, frame.maxY - visible.maxY),
+            leading: max(safe.left, visible.minX - frame.minX),
+            bottom: max(safe.bottom, visible.minY - frame.minY),
+            trailing: max(safe.right, frame.maxX - visible.maxX))
+        wallpaper.refresh(for: screen)
         let grid = GridLayout.fittingGrid(size: screen.frame.size, insets: store.screenInsets)
         store.setGrid(columns: grid.columns, rows: grid.rows)
     }
 
     @objc private func screensChanged() {
         guard isVisible else { return }
-        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first else { hide(); return }
         fit(to: screen)
     }
 
-    /// SwiftUI content over a frosted-glass blur of whatever is on screen behind the window.
-    private static func blurredHost(_ view: some View) -> NSView {
-        let blur = ClearGlassView()
-        let host = NSHostingView(rootView: view)
-        host.translatesAutoresizingMaskIntoConstraints = false
-        host.sizingOptions = []
-        blur.addSubview(host)
-        NSLayoutConstraint.activate([
-            host.leadingAnchor.constraint(equalTo: blur.leadingAnchor),
-            host.trailingAnchor.constraint(equalTo: blur.trailingAnchor),
-            host.topAnchor.constraint(equalTo: blur.topAnchor),
-            host.bottomAnchor.constraint(equalTo: blur.bottomAnchor),
-        ])
-        return blur
+    func handlePinch(_ event: PinchMotion.Event) {
+        switch event {
+        case .began(let opening):
+            // Keep macOS Show Desktop independent. Reversing an active pinch still works.
+            guard opening || Preferences.shared.spreadToClose else { return }
+            guard openingPinch == nil, !hiding, opening != isVisible, store.drag == nil,
+                  !store.showingOrganizer, store.openFolderID == nil else { return }
+            resetPaging()
+            if opening {
+                show(interactive: true)
+                guard panel.isVisible else { return }
+            }
+            openingPinch = opening
+            panel.ignoresMouseEvents = true
+        case .progress(let value):
+            guard let opening = openingPinch else { return }
+            let amount = opening ? value : 1 - value
+            pinch.amount = amount
+            panel.alphaValue = amount
+        case .ended(let commit):
+            guard let opening = openingPinch else { return }
+            openingPinch = nil
+            panel.ignoresMouseEvents = false
+            if opening == commit {
+                if opening { activatePanel() }
+                withAnimation(.spring(duration: 0.24, bounce: 0.04)) { pinch.amount = 1 }
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.15
+                    panel.animator().alphaValue = 1
+                }
+            } else {
+                hide()
+            }
+        }
     }
 
-    func show() {
-        hiding = false
+    private func activatePanel() {
+        NSApp.activate()
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(nil)
+        installMonitors()
+    }
+
+    func show(interactive: Bool = false) {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
-        store.screenInsets = EdgeInsets()
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+            ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        focusCheck?.cancel()
+        transition += 1
+        hiding = false
+        resetInput()
         fit(to: screen)
 
         store.query = ""
@@ -94,13 +204,16 @@ final class LauncherController {
         store.refreshInBackground()
 
         panel.alphaValue = 0
-        NSApp.activate()
-        // macOS only lets the menu bar hide together with the Dock; the Dock still slides up on hover.
-        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(nil) // keep the search field idle until the user types
-        DispatchQueue.main.async { [panel] in (panel.contentView as? ClearGlassView)?.stripTint() }
-        installMonitors()
+        openingPinch = nil
+        panel.ignoresMouseEvents = interactive
+        pinch.amount = interactive ? 0 : 1
+        if interactive {
+            // A tentative pinch must not steal focus from the current application.
+            store.isShown = true
+            panel.orderFrontRegardless()
+            return
+        }
+        activatePanel()
         withAnimation(.snappy(duration: 0.3)) { store.isShown = true }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.18
@@ -110,20 +223,26 @@ final class LauncherController {
 
     func hide() {
         guard panel.isVisible, !hiding else { return }
+        openingPinch = nil
+        panel.ignoresMouseEvents = false
         hiding = true
+        transition += 1
+        let token = transition
+        focusCheck?.cancel()
         removeMonitors()
-        store.cancelDrag()
-        store.isEditing = false
+        resetInput()
         store.closeFolder()
-        withAnimation(.easeIn(duration: 0.16)) { store.isShown = false }
+        withAnimation(.easeIn(duration: 0.16)) {
+            if pinch.amount < 1 { pinch.amount = 0 }
+            store.isShown = false
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.16
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.hiding else { return }
+                guard let self, self.hiding, self.transition == token else { return }
                 self.panel.orderOut(nil)
-                NSApp.presentationOptions = []
                 self.hiding = false
                 if NSApp.isActive && !NSApp.windows.contains(where: { $0.isVisible && $0 !== self.panel && $0.level == .normal }) {
                     NSApp.hide(nil) // return focus to the previous app
@@ -132,11 +251,11 @@ final class LauncherController {
         })
     }
 
-    /// "Add Application…": pick apps from anywhere on disk to put on the grid.
+    /// L("Add Application…"): pick apps from anywhere on disk to put on the grid.
     private func chooseApps() {
         let open = NSOpenPanel()
-        open.message = "Choose apps to add to Launch"
-        open.prompt = "Add"
+        open.message = L("Choose apps to add to Launch")
+        open.prompt = L("Add")
         open.allowedContentTypes = [.applicationBundle]
         open.allowsMultipleSelection = true
         open.treatsFilePackagesAsDirectories = false
@@ -152,6 +271,10 @@ final class LauncherController {
 
     private func installMonitors() {
         removeMonitors()
+        monitors.append(NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            self?.store.suppressDragUntilMouseDown = false
+            return event
+        } as Any)
         monitors.append(NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.panel else { return event }
             return self.handleKey(event) ? nil : event
@@ -180,6 +303,11 @@ final class LauncherController {
     private func handleKey(_ event: NSEvent) -> Bool {
         let searching = !store.query.isEmpty
         let columns = store.gridColumns
+        // Leave Control-arrow shortcuts to macOS Spaces and Mission Control.
+        if event.modifierFlags.contains(.control),
+           [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(Int(event.keyCode)) {
+            return false
+        }
         switch Int(event.keyCode) {
         case kVK_Escape:
             if store.drag != nil { store.cancelDrag() }
@@ -225,6 +353,7 @@ final class LauncherController {
               !chars.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               !(store.query.isEmpty && chars.trimmingCharacters(in: .whitespaces).isEmpty)
         else { return false }
+        resetPaging()
         store.query += chars
         store.searchFocusRequest += 1
         return true
@@ -237,99 +366,53 @@ final class LauncherController {
         return true
     }
 
+    private func finishSwipe(at time: TimeInterval, cancelled: Bool = false) {
+        wheelEnd?.cancel()
+        let step = cancelled ? 0 : motion.step(width: panel.frame.width, at: time)
+        motion = PageMotion()
+        let target = max(0, min(store.pageCount - 1, store.currentPage + step))
+        let bounce = target == store.currentPage
+        let animation: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? nil : .spring(duration: bounce ? 0.32 : 0.36, bounce: bounce ? 0.14 : 0.035)
+        withAnimation(animation) {
+            store.goToPage(target)
+            store.swipeOffset = 0
+        }
+    }
+
     private func handleScroll(_ event: NSEvent) -> Bool {
-        guard store.query.isEmpty, store.openFolderID == nil, !store.showingOrganizer else { return false }
-        let width = panel.frame.width
+        guard store.drag == nil, openingPinch == nil else { return true }
+        guard store.query.isEmpty, store.openFolderID == nil, !store.showingOrganizer else {
+            if store.swipeOffset != 0 { finishSwipe(at: event.timestamp, cancelled: true) }
+            return false
+        }
+        if event.phase.contains(.cancelled) || event.phase.contains(.ended) {
+            finishSwipe(at: event.timestamp, cancelled: event.phase.contains(.cancelled))
+            return true
+        }
+        guard event.momentumPhase.isEmpty else { return true }
+        let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
         if event.hasPreciseScrollingDeltas {
-            // Trackpad: follow the fingers, then snap to a page.
-            if event.phase == .began { swipeAccum = 0; swipeAxisHorizontal = nil }
-            if event.phase == .began || event.phase == .changed {
-                // Lock to one axis for the whole swipe, so a slightly diagonal swipe doesn't mix in the other
-                // direction and flip pages the wrong way.
-                if swipeAxisHorizontal == nil, max(abs(event.scrollingDeltaX), abs(event.scrollingDeltaY)) > 1 {
-                    swipeAxisHorizontal = abs(event.scrollingDeltaX) >= abs(event.scrollingDeltaY)
+            if event.phase.contains(.began) { motion = PageMotion() }
+            guard event.phase.isEmpty || event.phase.contains(.began) || event.phase.contains(.changed) else { return true }
+            motion.sample(dx: dx, dy: dy, time: event.timestamp)
+            store.swipeOffset = motion.offset(width: panel.frame.width, page: store.currentPage, count: store.pageCount)
+            wheelEnd?.cancel()
+            if event.phase.isEmpty {
+                // Some precision wheels don't emit a terminal event.
+                let time = event.timestamp
+                wheelEnd = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(85))
+                    guard !Task.isCancelled else { return }
+                    self?.finishSwipe(at: time)
                 }
-                guard let horizontal = swipeAxisHorizontal else { return true }
-                swipeAccum += horizontal ? event.scrollingDeltaX : event.scrollingDeltaY
-                var offset = swipeAccum
-                let atStart = store.currentPage == 0 && offset > 0
-                let atEnd = store.currentPage == store.pageCount - 1 && offset < 0
-                if atStart || atEnd { offset *= 0.3 } // rubber band
-                store.swipeOffset = offset
-            } else if event.phase == .ended || event.phase == .cancelled {
-                let threshold = width * 0.12
-                var target = store.currentPage
-                if swipeAccum < -threshold { target += 1 } else if swipeAccum > threshold { target -= 1 }
-                withAnimation(.snappy(duration: 0.32)) {
-                    store.goToPage(target)
-                    store.swipeOffset = 0
-                }
-                swipeAccum = 0
             }
             return true
         }
-        // Mouse wheel: one notch flips one page.
-        let delta = event.scrollingDeltaY != 0 ? event.scrollingDeltaY : event.scrollingDeltaX
-        guard abs(delta) > 0.5, Date().timeIntervalSince(lastWheelPage) > 0.35 else { return true }
+        let delta = abs(dx) > abs(dy) ? dx : dy
+        guard abs(delta) > 0.5, Date().timeIntervalSince(lastWheelPage) > 0.26 else { return true }
         lastWheelPage = Date()
-        withAnimation(.snappy(duration: 0.32)) { store.goToPage(store.currentPage + (delta < 0 ? 1 : -1)) }
+        withAnimation(.snappy(duration: 0.3)) { store.goToPage(store.currentPage + (delta < 0 ? 1 : -1)) }
         return true
-    }
-}
-
-/// A behind-window blur with the system tint removed, so the background keeps its true colors.
-final class ClearGlassView: NSVisualEffectView {
-    var blurRadius: CGFloat = 36
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        material = .fullScreenUI
-        blendingMode = .behindWindow
-        state = .active
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    override func layout() {
-        super.layout()
-        stripTint()
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        stripTint()
-    }
-
-    // The material's layers are (re)built lazily when the view draws, so strip after every update.
-    override func updateLayer() {
-        super.updateLayer()
-        stripTint()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        stripTint()
-    }
-
-    /// The material is a backdrop layer (blur + saturation) under "fill", "tone" and chameleon tint layers.
-    /// Keep only the blur.
-    /// Only the material layer (the one holding the CABackdropLayer) is touched; sibling layers,
-    /// like the SwiftUI content's, are left alone.
-    func stripTint() {
-        for material in layer?.sublayers ?? [] {
-            let parts = material.sublayers ?? []
-            guard parts.contains(where: { String(describing: type(of: $0)) == "CABackdropLayer" }) else { continue }
-            for part in parts {
-                let kind = String(describing: type(of: part))
-                if kind == "CABackdropLayer" {
-                    let filters = (part.filters ?? []).compactMap { $0 as? NSObject }
-                    let blur = filters.filter { ($0.value(forKey: "name") as? String) == "gaussianBlur" }
-                    blur.forEach { $0.setValue(blurRadius, forKey: "inputRadius") }
-                    if blur.count != filters.count { part.filters = blur }
-                } else if (part.name == "fill" || part.name == "tone" || kind.contains("Chameleon")) && !part.isHidden {
-                    part.isHidden = true
-                }
-            }
-        }
     }
 }

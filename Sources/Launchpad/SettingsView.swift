@@ -11,59 +11,92 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("Open Launch") {
-                LabeledContent("Keyboard shortcut") {
+            Picker(L("Language"), selection: $prefs.language) {
+                Text("简体中文").tag(LaunchLanguage.chinese)
+                Text("English").tag(LaunchLanguage.english)
+            }
+            Section(L("Open Launch")) {
+                LabeledContent(L("Keyboard shortcut")) {
                     HotKeyRecorder(combo: $prefs.hotKey, hotKey: hotKey)
                 }
-                Picker("Hot corner", selection: $prefs.hotCorner) {
-                    ForEach(ScreenCorner.allCases) { Text($0.label).tag($0) }
+                Picker(L("Hot corner"), selection: $prefs.hotCorner) {
+                    ForEach(ScreenCorner.allCases) { Text(L($0.label)).tag($0) }
                 }
-                Toggle("Trackpad pinch", isOn: $prefs.pinchEnabled)
+                Toggle(L("Trackpad pinch"), isOn: $prefs.pinchEnabled)
                 if prefs.pinchEnabled {
-                    Picker("Fingers", selection: $prefs.pinchFingers) {
-                        Text("Thumb + 3 fingers").tag(4)
-                        Text("Thumb + 4 fingers").tag(5)
+                    Picker(L("Fingers"), selection: $prefs.pinchFingers) {
+                        Text(L("Thumb + 3 fingers")).tag(4)
+                        Text(L("Thumb + 4 fingers")).tag(5)
                     }
-                    Text("Disable the matching gesture in Launchpad and System Settings › Trackpad › More Gestures to avoid opening both apps.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Toggle(L("Spread to close Launch"), isOn: $prefs.spreadToClose)
+                    Text(L("The system uses this gesture to show the desktop. Enabling it here may trigger both actions."))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                PinchConflictControls(prefs: prefs)
             }
 
-            Section("Layout") {
-                Button(store.didImportLegacyLayout ? "Layout imported from Launchpad" : "Import Layout from Launchpad…") {
+            Section(L("Layout")) {
+                Button(store.didImportLegacyLayout ? L("Layout imported from Launchpad") : L("Import Layout from Launchpad…")) {
                     confirmImport()
                 }
                 .disabled(store.didImportLegacyLayout)
-                Toggle("Fit grid to screen", isOn: $prefs.autoGrid)
+                Toggle(L("Classic grid (7 × 5)"), isOn: $prefs.autoGrid)
                 if !prefs.autoGrid {
-                    Stepper("Columns: \(prefs.columns)", value: $prefs.columns, in: 4...12)
-                    Stepper("Rows: \(prefs.rows)", value: $prefs.rows, in: 3...8)
+                    Stepper(LF("Columns: %@", String(prefs.columns)), value: $prefs.columns, in: 4...12)
+                    Stepper(LF("Rows: %@", String(prefs.rows)), value: $prefs.rows, in: 3...8)
                 }
-                LabeledContent("Icon size") {
-                    Slider(value: $prefs.iconSize, in: 48...128, step: 4)
-                        .frame(width: 200)
-                }
+                adjustment(L("Icon size"), $prefs.iconSize, 48...128, automatic: true)
+                adjustment(L("Horizontal gap"), $prefs.horizontalSpacing, 4...100, automatic: true)
+                adjustment(L("Vertical gap"), $prefs.verticalSpacing, 4...100, automatic: true)
+                adjustment(L("Label size"), $prefs.labelSize, 11...17)
+                Text(L("Launch reduces spacing and icon size when needed to fit your screen."))
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("General") {
-                Toggle("Open at login", isOn: $launchAtLogin)
+            Section(L("Background")) {
+                adjustment(L("Wallpaper blur"), $prefs.backgroundBlur, 0...60)
+                adjustment(L("Darken"), $prefs.backgroundDim, 0...70, unit: "%")
+                Button(L("Restore Classic Appearance")) { prefs.restoreAppearance() }
+                Text(L("Restores grid and background settings. App order and folders stay unchanged."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section(L("General")) {
+                Toggle(L("Open at login"), isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, enabled in setLaunchAtLogin(enabled) }
                 if let loginError {
                     Text(loginError).font(.caption).foregroundStyle(.red)
                 }
                 HStack {
-                    Button("Rescan Apps") { IconCache.shared.invalidate(); store.reload() }
-                    Button("Show Hidden Apps (\(store.hiddenApps.count))") { store.unhideAll() }
+                    Button(L("Rescan Apps")) { IconCache.shared.invalidate(); store.reload() }
+                    Button(LF("Show Hidden Apps (%@)", String(store.hiddenApps.count))) { store.unhideAll() }
                         .disabled(store.hiddenApps.isEmpty)
                     Spacer()
-                    Button("Reset Layout…", role: .destructive) { confirmReset() }
+                    Button(L("Reset Layout…"), role: .destructive) { confirmReset() }
                 }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 500, height: min(660, (NSScreen.main?.visibleFrame.height ?? 760) - 84))
+    }
+
+    // One detent below the minimum lets automatic sizing coexist with precise overrides.
+    private func adjustment(_ title: String, _ value: Binding<Int>, _ range: ClosedRange<Int>,
+                            automatic: Bool = false, unit: String = " pt") -> some View {
+        let lower = automatic ? range.lowerBound - 1 : range.lowerBound
+        let slider = Binding<Double>(
+            get: { Double(min(range.upperBound, max(lower, value.wrappedValue))) },
+            set: { value.wrappedValue = automatic && Int($0) == lower ? 0 : Int($0) }
+        )
+        let label = automatic && value.wrappedValue == 0 ? L("Auto") : String(value.wrappedValue) + unit
+        return LabeledContent(title) {
+            Slider(value: slider, in: Double(lower)...Double(range.upperBound), step: 1)
+                .frame(width: 180)
+                .accessibilityLabel(title)
+                .accessibilityValue(label)
+            Text(label).monospacedDigit().foregroundStyle(.secondary)
+                .frame(width: 62, alignment: .trailing)
+        }
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
@@ -78,17 +111,17 @@ struct SettingsView: View {
 
     private func confirmImport() {
         let alert = NSAlert()
-        alert.messageText = "Replace your Launch layout?"
-        alert.informativeText = "Launch will back up your current layout and import the order and folders of visible apps from Launchpad once. The two apps won’t sync."
-        alert.addButton(withTitle: "Import")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = L("Replace your Launch layout?")
+        alert.informativeText = L("Launch will back up your current layout and import the order and folders of visible apps from Launchpad once. The two apps won’t sync.")
+        alert.addButton(withTitle: L("Import"))
+        alert.addButton(withTitle: L("Cancel"))
         alert.buttons[0].hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         do {
             try store.importLegacyLayout()
         } catch {
             let failure = NSAlert()
-            failure.messageText = "Couldn’t import layout"
+            failure.messageText = L("Couldn’t import layout")
             failure.informativeText = error.localizedDescription
             failure.runModal()
         }
@@ -96,10 +129,10 @@ struct SettingsView: View {
 
     private func confirmReset() {
         let alert = NSAlert()
-        alert.messageText = "Reset layout?"
-        alert.informativeText = "All folders are removed and apps are sorted alphabetically."
-        alert.addButton(withTitle: "Reset")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = L("Reset layout?")
+        alert.informativeText = L("All folders are removed and apps are sorted alphabetically.")
+        alert.addButton(withTitle: L("Reset"))
+        alert.addButton(withTitle: L("Cancel"))
         alert.buttons[0].hasDestructiveAction = true
         if alert.runModal() == .alertFirstButtonReturn { store.resetLayout() }
     }
@@ -112,7 +145,7 @@ struct HotKeyRecorder: View {
     @State private var monitor: Any?
 
     var body: some View {
-        Button(recording ? "Press shortcut…" : combo.displayString) {
+        Button(recording ? L("Press shortcut…") : combo.displayString) {
             recording ? stop() : start()
         }
         .frame(minWidth: 120)

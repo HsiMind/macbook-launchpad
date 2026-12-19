@@ -3,16 +3,31 @@ import SwiftUI
 struct LaunchpadView: View {
     @Bindable var store: LaunchpadStore
     @FocusState private var searchFocused: Bool
-    @Namespace private var morph
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropTargeted = false
     private var prefs: Preferences { .shared }
+
+    /// Move the glass, heading and all rows as one surface. No per-icon
+    /// matching across the scroll clip, which could hide icons mid-flight.
+    private func folderTransition(_ folder: Folder, layout: GridLayout, viewport: CGSize) -> AnyTransition {
+        let key = LaunchpadStore.frameKey(LayoutEntry.folder(folder).id, inFolder: false)
+        guard !reduceMotion, let frame = store.cellFrames[key],
+              frame.intersects(CGRect(origin: .zero, size: viewport)) else { return .opacity }
+        let center = LaunchpadStore.iconCenter(in: frame, iconSize: layout.iconSize)
+        let scale = min(0.26, max(0.09, layout.iconSize * 0.86 / FolderOverlay.width(for: folder, layout: layout)))
+        return .scale(scale: scale)
+            .combined(with: .offset(x: center.x - viewport.width / 2, y: center.y - viewport.height / 2))
+            .combined(with: .opacity)
+    }
 
     var body: some View {
         GeometryReader { geo in
             let layout = GridLayout(size: geo.size, insets: store.screenInsets, columns: store.gridColumns,
-                                    rows: store.gridRows, maxIconSize: CGFloat(prefs.iconSize))
+                                    rows: store.gridRows, preferredIcon: CGFloat(prefs.iconSize),
+                                    horizontalSpacing: CGFloat(prefs.horizontalSpacing),
+                                    verticalSpacing: CGFloat(prefs.verticalSpacing), labelSize: CGFloat(prefs.labelSize))
             ZStack {
-                // The window itself is frosted glass over the screen. Tapping empty space closes the launcher.
+                // Tapping empty space closes the launcher.
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -21,11 +36,11 @@ struct LaunchpadView: View {
                         else { store.dismiss?() }
                     }
                     .contextMenu {
-                        Button("New Folder") { withAnimation(.spring(duration: 0.35)) { store.createFolder() } }
-                        Button("Add Application…") { store.chooseApps?() }
-                        Button("Organize Apps…") { withAnimation(.spring(duration: 0.35)) { store.showingOrganizer = true } }
+                        Button(L("New Folder")) { withAnimation(.spring(duration: 0.35)) { store.createFolder() } }
+                        Button(L("Add Application…")) { store.chooseApps?() }
+                        Button(L("Organize Apps…")) { withAnimation(.spring(duration: 0.35)) { store.showingOrganizer = true } }
                         Divider()
-                        Button("Settings…") { store.openSettings?() }
+                        Button(L("Settings…")) { store.openSettings?() }
                     }
 
                 VStack(spacing: 0) {
@@ -44,9 +59,10 @@ struct LaunchpadView: View {
 
                     PageDots(store: store)
                         .opacity(store.query.isEmpty && store.pageCount > 1 ? 1 : 0)
-                        .frame(height: layout.bottomInset)
+                        .frame(height: 48)
+                        .padding(.bottom, store.screenInsets.bottom)
                 }
-                .scaleEffect(store.isShown ? (store.openFolderID != nil ? 0.96 : 1) : 1.06)
+                .scaleEffect(reduceMotion ? 1 : (store.isShown ? (store.openFolderID != nil ? 0.96 : 1) : 1.06))
                 .opacity(store.isShown ? 1 : 0)
                 // Blur can't be captured offscreen, so screenshots fade the grid behind overlays instead.
                 .opacity(Screenshots.isRendering && (store.openFolderID != nil || store.showingOrganizer) ? 0.03 : 1)
@@ -61,10 +77,14 @@ struct LaunchpadView: View {
                     .ignoresSafeArea()
 
                 if let folder = store.openFolder {
-                    // The panel's glass and icons morph out of the folder icon (matched geometry);
-                    // everything else simply fades.
-                    FolderOverlay(store: store, folder: folder, layout: layout)
+                    Color.black.opacity(0.20)
+                        .contentShape(Rectangle())
+                        .onTapGesture { withAnimation(.easeOut(duration: 0.22)) { store.closeFolder() } }
                         .transition(.opacity)
+                        .zIndex(1)
+                    FolderOverlay(store: store, folder: folder, layout: layout)
+                        .id(folder.id)
+                        .transition(folderTransition(folder, layout: layout, viewport: geo.size))
                         .zIndex(2)
                 }
 
@@ -83,17 +103,17 @@ struct LaunchpadView: View {
                 }
 
                 HStack(spacing: 12) {
-                    CircleButton(symbol: "folder.badge.plus", help: "New Folder") {
+                    CircleButton(symbol: "folder.badge.plus", help: L("New Folder")) {
                         withAnimation(.spring(duration: 0.35)) { store.createFolder() }
                     }
-                    CircleButton(symbol: "wand.and.sparkles", help: "Organize Apps") {
+                    CircleButton(symbol: "wand.and.sparkles", help: L("Organize Apps")) {
                         withAnimation(.spring(duration: 0.35)) { store.showingOrganizer = true }
                     }
-                    CircleButton(symbol: "gearshape.fill", help: "Settings") { store.openSettings?() }
+                    CircleButton(symbol: "gearshape.fill", help: L("Settings")) { store.openSettings?() }
                 }
                 // Top-right, centered on the search bar's row (field is 34pt tall at the bottom of a 44pt band).
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .padding(.trailing, 28)
+                .padding(.trailing, 28 + store.screenInsets.trailing)
                 .padding(.top, layout.topInset + 44 - 14 - 20)
                 .opacity(store.isShown && store.openFolderID == nil && !store.showingOrganizer ? 1 : 0)
 
@@ -122,7 +142,9 @@ struct LaunchpadView: View {
             } isTargeted: { targeted in
                 withAnimation(.snappy(duration: 0.2)) { dropTargeted = targeted }
             }
-            .environment(\.launchpadNamespace, morph)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) :
+                        .spring(duration: store.openFolderID == nil ? 0.29 : 0.37, bounce: 0.045),
+                       value: store.openFolderID)
             .onAppear { store.viewportWidth = geo.size.width }
             .onChange(of: geo.size.width) { _, width in store.viewportWidth = width }
         }
@@ -133,56 +155,11 @@ struct LaunchpadView: View {
     }
 }
 
-/// Grid geometry derived from the screen size and preferences.
-struct GridLayout {
-    let columns: Int
-    let rows: Int
-    let iconSize: CGFloat
-    let cell: CGSize
-    let gridSize: CGSize
-    let topInset: CGFloat
-    let bottomInset: CGFloat
-
-    var labelSize: CGFloat { min(13.5, max(10.5, iconSize * 0.155)) }
-
-    init(size: CGSize, insets: EdgeInsets, columns: Int, rows: Int, maxIconSize: CGFloat) {
-        self.columns = columns
-        self.rows = rows
-        let area = Self.gridArea(size: size, insets: insets)
-        topInset = area.top
-        bottomInset = area.bottom
-        gridSize = area.size
-        cell = CGSize(width: area.size.width / CGFloat(columns), height: area.size.height / CGFloat(rows))
-        // Big displays get bigger icons rather than a denser grid.
-        let screenScale = min(max(area.size.height / 730, 1), 1.4)
-        iconSize = max(32, min(maxIconSize * screenScale, cell.width * 0.66, cell.height * 0.6))
-    }
-
-    /// The space the icon grid gets after the search bar, page dots and screen edges.
-    private static func gridArea(size: CGSize, insets: EdgeInsets) -> (size: CGSize, top: CGFloat, bottom: CGFloat) {
-        let top = insets.top + max(28, size.height * 0.045)
-        let bottom = insets.bottom + 56
-        let sidePadding = min(size.width * 0.12, 240)
-        let height = size.height - top - 44 - bottom - 30
-        return (CGSize(width: max(200, size.width - sidePadding * 2), height: max(150, height)), top, bottom)
-    }
-
-    /// Columns and rows for a screen: the Settings values, or a fit to the screen when "Fit grid to screen" is on.
-    @MainActor static func fittingGrid(size: CGSize, insets: EdgeInsets) -> (columns: Int, rows: Int) {
-        let prefs = Preferences.shared
-        guard prefs.autoGrid else { return (prefs.columns, prefs.rows) }
-        let area = gridArea(size: size, insets: insets)
-        // Aim for roughly the classic 7 x 5 Launchpad; small screens drop columns/rows, big ones add a little.
-        let columns = Int((area.size.width / 165).rounded())
-        let rows = Int((area.size.height / 150).rounded())
-        return (min(max(columns, 4), 8), min(max(rows, 3), 6))
-    }
-}
 
 /// Shown while something is dragged in from Finder.
 private struct DropHint: View {
     var body: some View {
-        Label("Drop apps to add them to Launch", systemImage: "plus.app")
+        Label(L("Drop apps to add them to Launch"), systemImage: "plus.app")
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
@@ -206,13 +183,13 @@ struct SearchField: View {
     private var active: Bool { focused.wrappedValue || !text.isEmpty }
 
     var body: some View {
-        // Launchpad's search: a compact rounded rectangle whose "Search" prompt sits centered while idle,
+        // Launchpad's search: a compact rounded rectangle whose L("Search") prompt sits centered while idle,
         // then slides to the leading edge once you click or type.
         ZStack {
             if !active {
                 HStack(spacing: 5) {
                     magnifier
-                    Text("Search")
+                    Text(L("Search"))
                         .font(.system(size: 13, weight: .regular))
                 }
                 .foregroundStyle(.white.opacity(hovering ? 0.75 : 0.6))
@@ -224,7 +201,7 @@ struct SearchField: View {
                 }
                 ZStack(alignment: .leading) {
                     if focused.wrappedValue && text.isEmpty {
-                        Text("Search")
+                        Text(L("Search"))
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(.white.opacity(0.45))
                             .allowsHitTesting(false)
@@ -243,7 +220,7 @@ struct SearchField: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("Clear Search")
+                    .help(L("Clear Search"))
                     .transition(.scale(scale: 0.5).combined(with: .opacity))
                 }
             }
@@ -287,10 +264,10 @@ struct SearchResults: View {
         let results = store.searchResults
         if results.isEmpty {
             VStack(spacing: 6) {
-                Text("No Results")
+                Text(L("No Results"))
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(.white.opacity(0.7))
-                Text("No apps match \u{201C}\(store.query.trimmingCharacters(in: .whitespaces))\u{201D}")
+                Text(LF("No apps match “%@”", store.query.trimmingCharacters(in: .whitespaces)))
                     .font(.system(size: 13))
                     .foregroundStyle(.white.opacity(0.45))
                     .lineLimit(1)
@@ -371,7 +348,7 @@ struct PageView: View {
         }
         // The exact slot grid, so drags can snap to slots (including empty ones).
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { store.pageGridFrames[page] = $0 }
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxHeight: .infinity, alignment: .center)
     }
 }
 
@@ -427,8 +404,8 @@ struct EntryCell: View {
         case .app(let path):
             if let app = store.apps[path] { AppMenu(store: store, app: app, folderID: nil) }
         case .folder(let folder):
-            Button("Open") { open() }
-            Button("Ungroup") { withAnimation(.spring(duration: 0.3)) { store.ungroup(folder.id) } }
+            Button(L("Open")) { open() }
+            Button(L("Ungroup")) { withAnimation(.spring(duration: 0.3)) { store.ungroup(folder.id) } }
         }
     }
 }
@@ -439,17 +416,17 @@ struct AppMenu: View {
     let folderID: UUID?
 
     var body: some View {
-        Button("Open") { store.launch(app) }
-        Button("Show in Finder") { store.showInFinder(app) }
-        Button("Hide from Launch") { withAnimation(.spring(duration: 0.3)) { store.hide(app) } }
+        Button(L("Open")) { store.launch(app) }
+        Button(L("Show in Finder")) { store.showInFinder(app) }
+        Button(L("Hide from Launch")) { withAnimation(.spring(duration: 0.3)) { store.hide(app) } }
         if folderID == nil && store.index(of: app.id) != nil {
-            Button("New Folder with “\(app.name)”") {
+            Button(LF("New Folder with “%@”", app.name)) {
                 withAnimation(.spring(duration: 0.35)) { store.createFolder(with: app.id) }
             }
         }
         if let folderID {
             Divider()
-            Button("Remove from Folder") {
+            Button(L("Remove from Folder")) {
                 withAnimation(.spring(duration: 0.3)) { store.removeFromFolder(folderID, app: app.id) }
             }
         }
@@ -463,12 +440,10 @@ struct AppCell: View {
     let iconSize: CGFloat
     var highlighted = false
     var mergeTarget = false
-    var matchID: String? = nil
     @State private var hovering = false
-    @Environment(\.launchpadNamespace) private var morph
 
     var body: some View {
-        VStack(spacing: 7) {
+        VStack(spacing: GridLayout.titleGap) {
             ZStack {
                 if mergeTarget {
                     // Same shape the new folder will have, so the icon sits concentrically inside it.
@@ -480,19 +455,19 @@ struct AppCell: View {
                     .resizable()
                     .interpolation(.high)
                     .frame(width: iconSize, height: iconSize)
-                    .matched(matchID, in: morph)
                     .scaleEffect(mergeTarget ? 0.7 : (hovering ? 1.05 : 1))
             }
-            .frame(width: iconSize * 1.15, height: iconSize * 1.15)
+            .frame(width: iconSize, height: iconSize)
             Text(app.name)
-                .font(.system(size: min(13, max(11, iconSize * 0.15)), weight: .regular))
+                .font(.system(size: GridLayout.fontSize, weight: .regular))
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.45), radius: 1.5, y: 1)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(maxWidth: iconSize * 1.6)
+                .frame(maxWidth: .infinity)
+                .frame(height: GridLayout.titleHeight(GridLayout.fontSize))
         }
-        .padding(6)
+        .padding(2)
         .background {
             if highlighted {
                 RoundedRectangle(cornerRadius: 18).fill(.white.opacity(0.18))
@@ -507,9 +482,6 @@ struct FolderIcon: View {
     let store: LaunchpadStore
     let folder: Folder
     let size: CGFloat
-    /// Whether this copy takes part in the open/close morph (the drag ghost doesn't).
-    var matched = true
-    @Environment(\.launchpadNamespace) private var morph
 
     var body: some View {
         // Concentric geometry: each tile's corner radius is the folder's radius minus the padding,
@@ -534,7 +506,6 @@ struct FolderIcon: View {
                         let i = row * 3 + col
                         if i < apps.count {
                             MiniIcon(path: apps[i], size: tile, radius: tileRadius)
-                                .matched(matched ? "app-" + apps[i] : nil, in: morph)
                         } else {
                             Color.clear.frame(width: tile, height: tile)
                         }
@@ -545,7 +516,6 @@ struct FolderIcon: View {
         .frame(width: side, height: side) // grid fills from the top-left, like the original
         .background {
             Color.clear
-                .matched(matched ? "folder-" + folder.id.uuidString : nil, in: morph)
                 .launchpadGlass(.regular, in: .rect(cornerRadius: outerRadius, style: .continuous))
         }
         .frame(width: size, height: size)
@@ -578,7 +548,7 @@ struct FolderCell: View {
     @State private var hovering = false
 
     var body: some View {
-        VStack(spacing: 7) {
+        VStack(spacing: GridLayout.titleGap) {
             Group {
                 // While open, the icon lives on as the panel; leave its slot empty.
                 if isOpen {
@@ -588,16 +558,17 @@ struct FolderCell: View {
                 }
             }
             .scaleEffect(highlighted ? 1.15 : (hovering ? 1.05 : 1))
-            .frame(width: iconSize * 1.15, height: iconSize * 1.15)
+            .frame(width: iconSize, height: iconSize)
             Text(folder.name)
-                .font(.system(size: min(13, max(11, iconSize * 0.15)), weight: .regular))
+                .font(.system(size: GridLayout.fontSize, weight: .regular))
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.45), radius: 1.5, y: 1)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(maxWidth: iconSize * 1.6)
+                .frame(maxWidth: .infinity)
+                .frame(height: GridLayout.titleHeight(GridLayout.fontSize))
         }
-        .padding(6)
+        .padding(2)
         .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
         .animation(.spring(duration: 0.25), value: highlighted)
     }
@@ -611,96 +582,97 @@ struct FolderOverlay: View {
     let layout: GridLayout
     @FocusState private var nameFocused: Bool
     @State private var addingApps = false
-    @Environment(\.launchpadNamespace) private var morph
+
+    private static func columnCount(_ folder: Folder, layout: GridLayout) -> Int {
+        let count = max(folder.apps.count, 1)
+        let maximum = max(3, min(6, layout.columns - 1))
+        return min(count, min(maximum, max(3, Int(Double(count).squareRoot().rounded(.up)))))
+    }
+
+    static func width(for folder: Folder, layout: GridLayout, addingApps: Bool = false) -> CGFloat {
+        let grid = CGFloat(columnCount(folder, layout: layout)) * min(layout.cell.width, 150)
+        return min(max(grid + 60, addingApps ? 600 : 420), layout.gridSize.width + 160)
+    }
 
     var body: some View {
-        // Square-ish rows, at least 3 across: 7 apps → 3 + 3 + 1, 16 → 4 x 4, 30 → 6 x 5.
-        let count = max(folder.apps.count, 1)
-        let maxColumns = max(3, min(6, layout.columns - 1))
-        let columns = min(count, min(maxColumns, max(3, Int(Double(count).squareRoot().rounded(.up)))))
+        let columns = Self.columnCount(folder, layout: layout)
         let cell = CGSize(width: min(layout.cell.width, 150), height: min(layout.cell.height, 150))
         let totalRows = (folder.apps.count + columns - 1) / columns
         let visibleRows = max(1, min(totalRows, Int(layout.gridSize.height * 0.7 / cell.height)))
-        ZStack {
-            Color.black.opacity(0.2)
-                .contentShape(Rectangle())
-                .onTapGesture { withAnimation(.spring(duration: 0.34, bounce: 0.05)) { store.closeFolder() } }
-
-            VStack(spacing: 18) {
-                TextField("Folder Name", text: Binding(
-                    get: { folder.name },
-                    set: { name in store.updateFolder(folder.id) { $0.name = name } }
-                ))
-                .textFieldStyle(.plain)
-                .multilineTextAlignment(.center)
-                .font(.system(size: 24, weight: .regular))
-                .foregroundStyle(.white)
-                .focused($nameFocused)
-                .frame(maxWidth: 360)
-                .overlay(alignment: .trailing) {
-                    Button { withAnimation(.spring(duration: 0.3)) { addingApps.toggle() } } label: {
-                        Image(systemName: addingApps ? "checkmark" : "plus")
-                            .font(.system(size: 14, weight: .semibold))
-                            .frame(width: 30, height: 30)
-                    }
-                    .buttonStyle(.plain)
-                    .launchpadGlass(.regular.interactive(), in: .circle)
-                    .help(addingApps ? "Done Adding" : "Add Apps")
-                    .offset(x: 44)
+        VStack(spacing: 18) {
+            TextField(L("Folder Name"), text: Binding(
+                get: { folder.name },
+                set: { name in store.updateFolder(folder.id) { $0.name = name } }
+            ))
+            .textFieldStyle(.plain)
+            .multilineTextAlignment(.center)
+            .font(.system(size: 24, weight: .regular))
+            .foregroundStyle(.white)
+            .focused($nameFocused)
+            .frame(maxWidth: 360)
+            .overlay(alignment: .trailing) {
+                Button { withAnimation(.spring(duration: 0.3)) { addingApps.toggle() } } label: {
+                    Image(systemName: addingApps ? "checkmark" : "plus")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 30)
                 }
+                .buttonStyle(.plain)
+                .launchpadGlass(.regular.interactive(), in: .circle)
+                .help(addingApps ? L("Done Adding") : L("Add Apps"))
+                .offset(x: 44)
+            }
 
-                if addingApps {
-                    AddAppsPicker(store: store, folderID: folder.id) {
-                        withAnimation(.spring(duration: 0.3)) { addingApps = false }
-                    }
-                    .transition(.opacity)
-                } else if folder.apps.isEmpty {
-                    Text("Drag apps here, or click + to add some.")
-                        .foregroundStyle(.secondary)
-                        .frame(height: 80)
+            if addingApps {
+                AddAppsPicker(store: store, folderID: folder.id) {
+                    withAnimation(.spring(duration: 0.3)) { addingApps = false }
                 }
+                .transition(.opacity)
+            } else if folder.apps.isEmpty {
+                Text(L("Drag apps here, or click + to add some."))
+                    .foregroundStyle(.secondary)
+                    .frame(height: 80)
+            }
 
-                ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell.width), spacing: 0), count: columns), spacing: 0) {
-                        ForEach(folder.apps, id: \.self) { path in
-                            if let app = store.apps[path] {
-                                let size = min(layout.iconSize, cell.width * 0.7)
-                                AppCell(app: app, iconSize: size, matchID: "app-" + path)
-                                    .wiggle(store.isEditing && store.drag?.id != path, seed: path)
-                                    .opacity(store.drag?.id == path ? 0 : 1)
-                                    .frame(width: cell.width, height: cell.height)
-                                    .overlay { if store.drag?.id == path { LandingSlot(iconSize: size) } }
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { if !store.isEditing { store.launch(app) } }
-                                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                                        withAnimation(.spring(duration: 0.3)) { store.isEditing = true }
-                                    })
-                                    .arrangeGesture(store, id: path, source: .folder(folder.id), iconSize: size)
-                                    .reportsFrame(LaunchpadStore.frameKey(path, inFolder: true), to: store)
-                                    .contextMenu { AppMenu(store: store, app: app, folderID: folder.id) }
-                            }
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell.width), spacing: 0), count: columns), spacing: 0) {
+                    ForEach(folder.apps, id: \.self) { path in
+                        if let app = store.apps[path] {
+                            let size = min(layout.iconSize, cell.width * 0.7)
+                            AppCell(app: app, iconSize: size)
+                                .wiggle(store.isEditing && store.drag?.id != path, seed: path)
+                                .opacity(store.drag?.id == path ? 0 : 1)
+                                .frame(width: cell.width, height: cell.height)
+                                .overlay { if store.drag?.id == path { LandingSlot(iconSize: size) } }
+                                .contentShape(Rectangle())
+                                .onTapGesture { if !store.isEditing { store.launch(app) } }
+                                .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                                    withAnimation(.spring(duration: 0.3)) { store.isEditing = true }
+                                })
+                                .arrangeGesture(store, id: path, source: .folder(folder.id), iconSize: size)
+                                .reportsFrame(LaunchpadStore.frameKey(path, inFolder: true), to: store)
+                                .contextMenu { AppMenu(store: store, app: app, folderID: folder.id) }
                         }
                     }
                 }
-                .scrollIndicators(.never)
-                .frame(height: CGFloat(visibleRows) * cell.height)
+                .folderDragGrid(store: store, columns: columns, cell: cell)
             }
-            .padding(30)
-            .frame(width: min(max(CGFloat(columns) * cell.width + 60, addingApps ? 600 : 420), layout.gridSize.width + 160))
-            .background {
-                // Grows out of the folder icon's glass when opening, and shrinks back into it when closing.
-                Color.clear
-                    .matched("folder-" + folder.id.uuidString, in: morph)
-                    .launchpadGlass(.regular, in: .rect(cornerRadius: 40, style: .continuous))
-            }
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { store.folderPanelFrame = $0 }
-            .onDisappear { store.folderPanelFrame = .zero }
-            .environment(\.colorScheme, .dark)
+            .scrollIndicators(.never)
+            .frame(height: CGFloat(visibleRows) * cell.height)
+            .folderDragViewport(store: store)
         }
+        .padding(30)
+        .frame(width: Self.width(for: folder, layout: layout, addingApps: addingApps))
+        .background {
+            Color.clear
+                .launchpadGlass(.regular, in: .rect(cornerRadius: 40, style: .continuous))
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { store.folderPanelFrame = $0 }
+        .onDisappear { if store.openFolderID == nil { store.folderPanelFrame = .zero } }
+        .environment(\.colorScheme, .dark)
         .onChange(of: nameFocused) { _, focused in store.editingFolderName = focused }
         .onAppear {
             // A brand-new folder starts with its name selected and the app picker open.
-            if folder.name == "New Folder" && folder.apps.count <= 1 {
+            if folder.name == L("New Folder") && folder.apps.count <= 1 {
                 nameFocused = true
                 addingApps = folder.apps.isEmpty
             }
@@ -747,18 +719,6 @@ struct CircleButton: View {
     }
 }
 
-extension View {
-    /// matchedGeometryEffect when both an id and a namespace are available.
-    @ViewBuilder
-    func matched(_ id: String?, in namespace: Namespace.ID?) -> some View {
-        if let id, let namespace {
-            matchedGeometryEffect(id: id, in: namespace)
-        } else {
-            self
-        }
-    }
-}
-
 /// A soft outline marking the slot a dragged icon will snap into.
 struct LandingSlot: View {
     let iconSize: CGFloat
@@ -770,7 +730,7 @@ struct LandingSlot: View {
             .overlay(shape.strokeBorder(.white.opacity(0.35), lineWidth: 1.5))
             .frame(width: iconSize * 0.84, height: iconSize * 0.84)
             // Same spot as the icon in a cell (the label sits below it).
-            .offset(y: -(7 + iconSize * 0.155 * 1.25) / 2)
+            .offset(y: -GridLayout.iconOffset)
             .transition(.opacity)
             .allowsHitTesting(false)
     }

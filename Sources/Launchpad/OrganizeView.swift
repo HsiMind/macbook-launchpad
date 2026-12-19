@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The "Organize Apps" assistant: proposes category folders, lets you trim them, then applies.
+/// The L("Organize Apps") assistant: proposes category folders, lets you trim them, then applies.
 struct OrganizeOverlay: View {
     let store: LaunchpadStore
     @State private var keepExisting = true
@@ -19,20 +19,20 @@ struct OrganizeOverlay: View {
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(.white)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Organize Apps")
+                        Text(L("Organize Apps"))
                             .font(.system(size: 22, weight: .semibold))
-                        Text("Group your apps into folders by what they do. You can undo this afterwards.")
+                        Text(L("Group your apps into folders by what they do. You can undo this afterwards."))
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Toggle("Keep my existing folders", isOn: $keepExisting)
+                Toggle(L("Keep my existing folders"), isOn: $keepExisting)
                     .toggleStyle(.switch)
                     .onChange(of: keepExisting) { _, _ in rebuild() }
 
                 if plan.isEmpty {
-                    Text("Everything is already organized.")
+                    Text(L("Everything is already organized."))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 120)
                 } else {
@@ -55,9 +55,9 @@ struct OrganizeOverlay: View {
                     Text(count == 1 ? "1 folder" : "\(count) folders")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Cancel") { close() }
+                    Button(L("Cancel")) { close() }
                         .keyboardShortcut(.cancelAction)
-                    Button("Organize") { apply() }
+                    Button(L("Organize")) { apply() }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.glassProminent)
                         .disabled(count == 0)
@@ -101,7 +101,7 @@ private struct PlanRow: View {
             Toggle("", isOn: $included)
                 .toggleStyle(.checkbox)
                 .labelsHidden()
-            TextField("Folder name", text: $folder.name)
+            TextField(L("Folder name"), text: $folder.name)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14, weight: .semibold))
                 .frame(width: 120)
@@ -141,9 +141,9 @@ struct AddAppsPicker: View {
 
         VStack(spacing: 12) {
             HStack {
-                TextField("Filter apps", text: $filter)
+                TextField(L("Filter apps"), text: $filter)
                     .textFieldStyle(.roundedBorder)
-                Button("Done", action: done)
+                Button(L("Done"), action: done)
                     .buttonStyle(.glassProminent)
             }
             ScrollView {
@@ -165,7 +165,7 @@ struct AddAppsPicker: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("Add \(app.name)")
+                        .help(LF("Add %@", app.name))
                     }
                 }
             }
@@ -182,8 +182,8 @@ struct UndoToast: View {
     var body: some View {
         HStack(spacing: 14) {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            Text("Apps organized into folders")
-            Button("Undo") {
+            Text(L("Apps organized into folders"))
+            Button(L("Undo")) {
                 withAnimation(.spring(duration: 0.4)) { store.undoOrganization() }
             }
             .buttonStyle(.glass)

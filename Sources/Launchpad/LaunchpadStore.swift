@@ -19,6 +19,17 @@ final class LaunchpadStore {
     var folderTargetID: String?
     /// The icon being dragged, if any (see Arranging.swift).
     var drag: DragState?
+    @ObservationIgnored var dragOrigin: (entries: [LayoutEntry], page: Int)?
+    @ObservationIgnored var suppressDragUntilMouseDown = false
+    @ObservationIgnored var crossedPage = false
+    @ObservationIgnored var settleToken = 0
+
+    func restoreDragOrigin() {
+        guard let origin = dragOrigin else { return }
+        entries = origin.entries
+        goToPage(origin.page)
+        dragOrigin = nil
+    }
     /// Jiggle mode: icons wiggle and clicks don't launch, like the original Launchpad.
     var isEditing = false
 
@@ -27,6 +38,8 @@ final class LaunchpadStore {
     @ObservationIgnored var cellFrames: [String: CGRect] = [:]
     /// Each page's icon grid (columns x rows of slots), for snapping drags to slots.
     @ObservationIgnored var pageGridFrames: [Int: CGRect] = [:]
+    @ObservationIgnored var folderGeometry = FolderDragGeometry()
+    @ObservationIgnored var scrollFolder: ((CGFloat) -> Void)?
     @ObservationIgnored var folderPanelFrame: CGRect = .zero
     @ObservationIgnored var viewportWidth: CGFloat = 1440
     @ObservationIgnored var pendingWork: DispatchWorkItem?
@@ -47,6 +60,7 @@ final class LaunchpadStore {
     var editingFolderName = false
     var showingOrganizer = false
 
+    var cancelPaging: (() -> Void)?
     var dismiss: (() -> Void)?
     var openSettings: (() -> Void)?
     var chooseApps: (() -> Void)?
@@ -165,7 +179,7 @@ final class LaunchpadStore {
     }
 
     func save() {
-        guard persistsLayout, let data = try? JSONEncoder().encode(entries) else { return }
+        guard dragOrigin == nil, persistsLayout, let data = try? JSONEncoder().encode(entries) else { return }
         try? data.write(to: layoutURL, options: .atomic)
     }
 
@@ -305,10 +319,10 @@ final class LaunchpadStore {
         save()
     }
 
-    func moveInFolder(_ folderID: UUID, app: String, to target: String) {
+    func moveInFolder(_ folderID: UUID, app: String, to index: Int) {
         updateFolder(folderID) { folder in
-            guard let from = folder.apps.firstIndex(of: app), let to = folder.apps.firstIndex(of: target), from != to else { return }
-            folder.apps.insert(folder.apps.remove(at: from), at: to)
+            guard let from = folder.apps.firstIndex(of: app), folder.apps.indices.contains(index), from != index else { return }
+            folder.apps.insert(folder.apps.remove(at: from), at: index)
         }
     }
 
@@ -328,7 +342,7 @@ final class LaunchpadStore {
 
     /// Creates a folder (optionally around an app, taking its slot) and opens it for naming.
     func createFolder(with app: String? = nil) {
-        let folder = Folder(id: UUID(), name: "New Folder", apps: app.map { [$0] } ?? [])
+        let folder = Folder(id: UUID(), name: L("New Folder"), apps: app.map { [$0] } ?? [])
         if let app, let i = index(of: app) {
             entries[i] = .folder(folder)
         } else {

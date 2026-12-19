@@ -20,7 +20,7 @@ struct HotKeyCombo: Equatable {
     var keyCode: UInt32
     var modifiers: NSEvent.ModifierFlags
 
-    static let `default` = HotKeyCombo(keyCode: UInt32(kVK_Space), modifiers: [.option])
+    static let `default` = HotKeyCombo(keyCode: UInt32(kVK_ANSI_L), modifiers: [.control, .option])
 
     var carbonModifiers: UInt32 {
         var result: UInt32 = 0
@@ -90,7 +90,7 @@ final class Preferences {
             "hotKeyCode": Int(HotKeyCombo.default.keyCode),
             "hotKeyModifiers": Int(HotKeyCombo.default.modifiers.rawValue),
             "hotCorner": ScreenCorner.none.rawValue,
-            "pinchEnabled": true,
+            "pinchEnabled": false,
             "pinchFingers": 4,
             "autoGrid": true,
             "columns": 7,

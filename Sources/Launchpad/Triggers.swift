@@ -24,7 +24,7 @@ final class HotKey {
     func register(_ combo: HotKeyCombo) {
         if let ref { UnregisterEventHotKey(ref) }
         ref = nil
-        let id = EventHotKeyID(signature: OSType(0x4C50_4144), id: 1) // 'LPAD'
+        let id = EventHotKeyID(signature: OSType(0x4C4E_4348), id: 1) // 'LNCH'
         let status = RegisterEventHotKey(combo.keyCode, combo.carbonModifiers, id, GetApplicationEventTarget(), 0, &ref)
         if status != noErr { NSLog("Hot key registration failed: \(status)") }
     }

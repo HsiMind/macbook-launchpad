@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !atLogin { launcher.show() }
     }
 
-    /// An app dropped on our Dock icon, or opened with Launchpad from Finder: add it and show where it landed.
+    /// An app dropped on our Dock icon, or opened with Launch from Finder: add it and show where it landed.
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !store.addApps(urls).isEmpty else { return }
         if !launcher.isVisible { launcher.show() }
@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         withObservationTracking {
             let prefs = Preferences.shared
             _ = (prefs.hotKey, prefs.hotCorner, prefs.pinchEnabled, prefs.pinchFingers)
-        } onChange: {
+        } onChange: { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 self?.applyPreferences()
                 self?.observePreferences()
@@ -80,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 520),
                                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
-            window.title = "Launchpad Settings"
+            window.title = "Launch Settings"
             window.titlebarAppearsTransparent = true
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: SettingsView(store: store, hotKey: hotKey))
@@ -98,13 +98,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         main.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Launchpad", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About Launch", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
-        appMenu.addItem(withTitle: "Show Launchpad", action: #selector(showLauncher), keyEquivalent: "l")
+        appMenu.addItem(withTitle: "Show Launch", action: #selector(showLauncher), keyEquivalent: "l")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide Launchpad", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "Quit Launchpad", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Hide Launch", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Quit Launch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()

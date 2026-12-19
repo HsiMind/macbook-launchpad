@@ -12,5 +12,6 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [.linkedFramework("Carbon"), .linkedFramework("ServiceManagement")]
         ),
+        .testTarget(name: "LaunchTests", dependencies: ["Launchpad"]),
     ]
 )

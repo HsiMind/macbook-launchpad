@@ -11,7 +11,7 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("Open Launchpad") {
+            Section("Open Launch") {
                 LabeledContent("Keyboard shortcut") {
                     HotKeyRecorder(combo: $prefs.hotKey, hotKey: hotKey)
                 }
@@ -24,13 +24,17 @@ struct SettingsView: View {
                         Text("Thumb + 3 fingers").tag(4)
                         Text("Thumb + 4 fingers").tag(5)
                     }
-                    Text("Turn off the matching system gesture in System Settings › Trackpad › More Gestures so both don't fire. Clicking the Dock icon also opens Launchpad.")
+                    Text("Disable the matching gesture in Launchpad and System Settings › Trackpad › More Gestures to avoid opening both apps.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
 
             Section("Layout") {
+                Button(store.didImportLegacyLayout ? "Layout imported from Launchpad" : "Import Layout from Launchpad…") {
+                    confirmImport()
+                }
+                .disabled(store.didImportLegacyLayout)
                 Toggle("Fit grid to screen", isOn: $prefs.autoGrid)
                 if !prefs.autoGrid {
                     Stepper("Columns: \(prefs.columns)", value: $prefs.columns, in: 4...12)
@@ -69,6 +73,24 @@ struct SettingsView: View {
         } catch {
             loginError = error.localizedDescription
             launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+    }
+
+    private func confirmImport() {
+        let alert = NSAlert()
+        alert.messageText = "Replace your Launch layout?"
+        alert.informativeText = "Launch will back up your current layout and import the order and folders of visible apps from Launchpad once. The two apps won’t sync."
+        alert.addButton(withTitle: "Import")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try store.importLegacyLayout()
+        } catch {
+            let failure = NSAlert()
+            failure.messageText = "Couldn’t import layout"
+            failure.informativeText = error.localizedDescription
+            failure.runModal()
         }
     }
 

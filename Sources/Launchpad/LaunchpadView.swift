@@ -182,7 +182,7 @@ struct GridLayout {
 /// Shown while something is dragged in from Finder.
 private struct DropHint: View {
     var body: some View {
-        Label("Drop apps to add them to Launchpad", systemImage: "plus.app")
+        Label("Drop apps to add them to Launch", systemImage: "plus.app")
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
@@ -441,7 +441,7 @@ struct AppMenu: View {
     var body: some View {
         Button("Open") { store.launch(app) }
         Button("Show in Finder") { store.showInFinder(app) }
-        Button("Hide from Launchpad") { withAnimation(.spring(duration: 0.3)) { store.hide(app) } }
+        Button("Hide from Launch") { withAnimation(.spring(duration: 0.3)) { store.hide(app) } }
         if folderID == nil && store.index(of: app.id) != nil {
             Button("New Folder with “\(app.name)”") {
                 withAnimation(.spring(duration: 0.35)) { store.createFolder(with: app.id) }

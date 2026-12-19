@@ -53,7 +53,7 @@ final class LaunchpadStore {
 
     private let layoutURL: URL = {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Launchpad", isDirectory: true)
+            .appendingPathComponent("Launch", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("layout.json")
     }()
@@ -126,30 +126,30 @@ final class LaunchpadStore {
     }
 
     nonisolated private static func installedApps(added: [String], hidden: Set<String>) -> [AppInfo] {
-        var seen = Set<String>()
-        return (AppScanner.scan() + added.compactMap { AppScanner.app(at: URL(fileURLWithPath: $0)) })
-            .filter { !hidden.contains($0.id) && seen.insert($0.id).inserted }
+        let extra = added.compactMap { AppScanner.app(at: URL(fileURLWithPath: $0)) }
+        return LaunchLayout.visibleApps(AppScanner.scan() + extra, hidden: hidden)
+    }
+
+    private(set) var didImportLegacyLayout = UserDefaults.standard.bool(forKey: "didImportLegacyLayout")
+
+    func importLegacyLayout() throws {
+        guard persistsLayout, !didImportLegacyLayout else { return }
+        let source = layoutURL.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Launchpad/layout.json")
+        entries = try LaunchLayout.importLayout(from: source, to: layoutURL, current: entries, apps: Array(apps.values))
+        refreshGeneration += 1
+        openFolderID = nil
+        currentPage = 0
+        undoEntries = nil
+        didImportLegacyLayout = true
+        UserDefaults.standard.set(true, forKey: "didImportLegacyLayout")
     }
 
     private func apply(_ scanned: [AppInfo]) {
         refreshGeneration += 1 // results of any in-flight background scan are now stale
         apps = Dictionary(scanned.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
-        var placed = Set<String>()
-        var reconciled: [LayoutEntry] = []
-        for entry in entries {
-            switch entry {
-            case .app(let path):
-                if apps[path] != nil, placed.insert(path).inserted { reconciled.append(entry) }
-            case .folder(var folder):
-                folder.apps = folder.apps.filter { apps[$0] != nil && placed.insert($0).inserted }
-                if !folder.apps.isEmpty { reconciled.append(.folder(folder)) }
-            }
-        }
-        let newApps = scanned.filter { !placed.contains($0.id) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        reconciled += newApps.map { .app($0.id) }
-
+        let reconciled = LaunchLayout.reconcile(entries, with: scanned)
         if reconciled != entries {
             entries = reconciled
             save()
@@ -173,8 +173,8 @@ final class LaunchpadStore {
     /// grid, and turns to the page of the last one. Returns the paths that were added or were already there.
     @discardableResult
     func addApps(_ urls: [URL]) -> [String] {
-        let me = Bundle.main.bundleURL.resolvingSymlinksInPath().path
-        let ids = urls.compactMap { AppScanner.app(at: $0)?.id }.filter { $0 != me }
+        let candidates = urls.compactMap { AppScanner.app(at: $0) }
+        let ids = LaunchLayout.visibleApps(candidates, hidden: []).map(\.id)
         guard !ids.isEmpty else { return [] }
         hiddenApps.subtract(ids)
         let scanned = Set(AppScanner.scan().map(\.id))

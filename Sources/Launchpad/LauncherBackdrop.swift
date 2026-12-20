@@ -1,42 +1,109 @@
 import AppKit
+import CoreImage
 import ImageIO
 import SwiftUI
 
-/// One decoded wallpaper at a time. Never capture other windows or require screen recording.
+struct WallpaperTone {
+    /// Preserve the zero and maximum positions of the Darken slider.
+    static func dim(_ percent: Int, brightness: Double) -> Double {
+        let base = min(0.7, max(0, Double(percent) / 100))
+        let weight = min(1, base / 0.25, (0.7 - base) / 0.25)
+        return base + (min(1, max(0, brightness)) - 0.4) * 0.32 * weight
+    }
+}
+
+struct WallpaperFrame: Sendable {
+    let image: CGImage
+    let brightness: Double
+}
+
+/// Serialise expensive work and retain only the last rendered still.
+actor WallpaperRenderer {
+    private struct Key: Equatable {
+        let url: URL
+        let modified: Date?
+        let size: CGSize
+        let blur: Int
+    }
+
+    private lazy var context = CIContext(options: [.cacheIntermediates: false])
+    private let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    private var cache: (Key, WallpaperFrame)?
+
+    func render(url: URL, size: CGSize, blur: Int) -> WallpaperFrame? {
+        guard !Task.isCancelled, size.width > 0, size.height > 0 else { return nil }
+        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let key = Key(url: url, modified: modified, size: size, blur: blur)
+        if modified != nil, let cache, cache.0 == key { return cache.1 }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: blur >= 12 ? 960 : 2560
+        ]
+        guard let still = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              !Task.isCancelled else { return nil }
+        let input = CIImage(cgImage: still)
+        let extent = input.extent
+        let scale = min(extent.width / size.width, extent.height / size.height)
+        let crop = CGRect(x: (extent.width - size.width * scale) / 2,
+                          y: (extent.height - size.height * scale) / 2,
+                          width: size.width * scale, height: size.height * scale).integral.intersection(extent)
+        let average = input.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: crop)])
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(average, toBitmap: &pixel, rowBytes: 4,
+                       bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: space)
+        let brightness = (0.2126 * Double(pixel[0]) + 0.7152 * Double(pixel[1]) + 0.0722 * Double(pixel[2])) / 255
+        let image: CGImage
+        if blur > 0 {
+            // Clamp before blurring to avoid transparent borders. Bake the color lift once.
+            let result = input.clampedToExtent()
+                .applyingGaussianBlur(sigma: CGFloat(blur) * scale)
+                .cropped(to: crop)
+                .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.10])
+            guard !Task.isCancelled,
+                  let output = context.createCGImage(result, from: crop, format: .RGBA8, colorSpace: space)
+            else { return nil }
+            image = output
+        } else {
+            image = still
+        }
+        let frame = WallpaperFrame(image: image, brightness: brightness)
+        cache = (key, frame)
+        return frame
+    }
+}
+
 @MainActor @Observable
 final class DesktopWallpaper {
-    private(set) var image: CGImage?
+    private var frame: WallpaperFrame?
+    var image: CGImage? { frame?.image }
+    var brightness: Double { frame?.brightness ?? 0.4 }
     private var source: URL?
-    private var modified: Date?
+    private var size: CGSize = .zero
+    private let renderer = WallpaperRenderer()
     private var load: Task<Void, Never>?
 
     func refresh(for screen: NSScreen) {
-        load?.cancel()
         let url = NSWorkspace.shared.desktopImageURL(for: screen)
         if source != url {
             source = url
-            image = nil
-            modified = nil
+            frame = nil
         }
-        guard let url, url.isFileURL else { return }
-        let cachedDate = modified
-        load = Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> (CGImage?, Date?) in
-                let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                if let date, date == cachedDate { return (nil, date) }
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return (nil, nil) }
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 2560
-                ]
-                return (CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary), date)
-            }.value
+        size = screen.frame.size
+        updateBlur(Preferences.shared.backgroundBlur)
+    }
+
+    func updateBlur(_ blur: Int, debounce: Bool = false) {
+        load?.cancel()
+        guard let source, source.isFileURL else { return }
+        load = Task { [size] in
+            if debounce { try? await Task.sleep(for: .milliseconds(90)) }
             guard !Task.isCancelled else { return }
-            if let date = result.1, date == cachedDate { return }
-            image = result.0
-            modified = image == nil ? nil : result.1
+            let result = await renderer.render(url: source, size: size, blur: blur)
+            guard !Task.isCancelled, frame?.image !== result?.image else { return }
+            frame = result
         }
     }
 }
@@ -48,12 +115,10 @@ struct LauncherBackdrop: View {
 
     var body: some View {
         let prefs = Preferences.shared
-        let radius = CGFloat(prefs.backgroundBlur)
         GeometryReader { geo in
             ZStack {
                 Color(red: 0.13, green: 0.16, blue: 0.21)
                 if !reduceTransparency {
-                    // Some animated wallpapers expose a directory or movie instead of a still.
                     LinearGradient(colors: [Color(red: 0.32, green: 0.46, blue: 0.62),
                                             Color(red: 0.16, green: 0.18, blue: 0.32)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -62,15 +127,17 @@ struct LauncherBackdrop: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: geo.size.width, height: geo.size.height)
-                            .blur(radius: radius, opaque: true)
                     }
-                    Color.black.opacity(Double(prefs.backgroundDim) / 100)
+                    Color.black.opacity(WallpaperTone.dim(prefs.backgroundDim, brightness: wallpaper.brightness))
+                    LinearGradient(colors: [.white.opacity(0.045), .clear, .black.opacity(0.085)],
+                                   startPoint: .top, endPoint: .bottom)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: wallpaper.image != nil)
         }
+        .onChange(of: prefs.backgroundBlur) { _, radius in wallpaper.updateBlur(radius, debounce: true) }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

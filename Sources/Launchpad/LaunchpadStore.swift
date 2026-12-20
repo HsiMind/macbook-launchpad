@@ -9,18 +9,40 @@ final class LaunchpadStore {
     private(set) var entries: [LayoutEntry] = []
 
     // Transient UI state
-    var query = "" { didSet { if query != oldValue { selection = 0 } } }
+    var query = "" {
+        didSet {
+            guard query != oldValue else { return }
+            selection = 0
+            searchResults = searchIndex.results(query)
+        }
+    }
     var selection = 0
-    /// Bumped when typing starts while the search field isn't focused; the view focuses it in response.
-    var searchFocusRequest = 0
     var currentPage = 0
     var swipeOffset: CGFloat = 0
-    var openFolderID: UUID?
+    var openFolderID: UUID? {
+        didSet {
+            guard oldValue != openFolderID else { return }
+            pendingFolderReveal = nil
+            folderPager.cancelMotion()
+            folderPanelFrame = .zero
+            folderGeometry = FolderDragGeometry()
+            if let id = openFolderID {
+                folderPager = FolderPager()
+                cancelPaging?()
+                folderSourceFrame = cellFrames[Self.frameKey("folder:" + id.uuidString, inFolder: false)]
+            }
+        }
+    }
+    @ObservationIgnored var folderSourceFrame: CGRect?
     var folderTargetID: String?
+    @ObservationIgnored var pendingFolderReveal: UUID?
+    @ObservationIgnored var folderEntryPoint: CGPoint?
+    @ObservationIgnored var dragStartFolder: UUID?
     /// The icon being dragged, if any (see Arranging.swift).
     var drag: DragState?
     @ObservationIgnored var dragOrigin: (entries: [LayoutEntry], page: Int)?
     @ObservationIgnored var suppressDragUntilMouseDown = false
+    @ObservationIgnored var dragFolderPage: Int?
     @ObservationIgnored var crossedPage = false
     @ObservationIgnored var settleToken = 0
 
@@ -39,14 +61,13 @@ final class LaunchpadStore {
     /// Each page's icon grid (columns x rows of slots), for snapping drags to slots.
     @ObservationIgnored var pageGridFrames: [Int: CGRect] = [:]
     @ObservationIgnored var folderGeometry = FolderDragGeometry()
-    @ObservationIgnored var scrollFolder: ((CGFloat) -> Void)?
+    private(set) var folderPager = FolderPager()
     @ObservationIgnored var folderPanelFrame: CGRect = .zero
     @ObservationIgnored var viewportWidth: CGFloat = 1440
     @ObservationIgnored var pendingWork: DispatchWorkItem?
     @ObservationIgnored var pendingKey: String?
     /// Drives a drag after its gesture's view is gone (an app pulled out of a folder; see Arranging.swift).
     @ObservationIgnored var mouseFollower: Any?
-    var isShown = false
     var screenInsets = EdgeInsets()
 
     /// Apps the user chose to hide from the grid and search.
@@ -161,7 +182,11 @@ final class LaunchpadStore {
 
     private func apply(_ scanned: [AppInfo]) {
         refreshGeneration += 1 // results of any in-flight background scan are now stale
-        apps = Dictionary(scanned.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let updated = Dictionary(scanned.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        if updated != apps {
+            apps = updated
+            prepareSearchIndex(updated)
+        }
 
         let reconciled = LaunchLayout.reconcile(entries, with: scanned)
         if reconciled != entries {
@@ -221,30 +246,37 @@ final class LaunchpadStore {
 
     // MARK: Search
 
-    var searchResults: [AppInfo] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return [] }
-        func score(_ app: AppInfo) -> Int? {
-            let name = app.name.lowercased()
-            if name == q { return 0 }
-            if name.hasPrefix(q) { return 1 }
-            let words = name.split(whereSeparator: { $0 == " " || $0 == "-" || $0 == "." })
-            if words.contains(where: { $0.hasPrefix(q) }) { return 2 }
-            let initials = String(words.compactMap(\.first))
-            if initials.hasPrefix(q) { return 3 }
-            if name.contains(q) { return 4 }
-            if let bundle = app.bundleID?.lowercased(), bundle.contains(q) { return 5 }
-            return nil
+    @ObservationIgnored private var searchIndex = AppSearchIndex()
+    private var indexing: Task<Void, Never>?
+
+    private func prepareSearchIndex(_ updated: [String: AppInfo]) {
+        indexing?.cancel()
+        // Do not offer a removed application while rebuilding the index.
+        searchIndex.retainInstalled(updated)
+        searchResults = searchIndex.results(query)
+        selection = 0
+        let previous = searchIndex
+        indexing = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) {
+                var index = previous
+                index.update(updated)
+                return index
+            }
+            let ready = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self else { return }
+            self.searchIndex = ready
+            self.searchResults = ready.results(self.query)
+            self.selection = 0
+            self.indexing = nil
         }
-        let scored: [(app: AppInfo, rank: Int)] = apps.values.compactMap { app in
-            guard let rank = score(app) else { return nil }
-            return (app, rank)
-        }
-        return scored.sorted { a, b in
-            if a.rank != b.rank { return a.rank < b.rank }
-            return a.app.name.localizedStandardCompare(b.app.name) == .orderedAscending
-        }.map(\.app)
     }
+
+    var preparingSearch: Bool { indexing != nil }
+    private(set) var searchResults: [AppInfo] = []
+
+    var didLaunch: ((AppInfo) -> Void)?
 
     // MARK: Actions
 
@@ -254,7 +286,7 @@ final class LaunchpadStore {
         NSWorkspace.shared.openApplication(at: app.url, configuration: config) { _, error in
             if let error { NSLog("Launch failed: \(error.localizedDescription)") }
         }
-        dismiss?()
+        if let didLaunch { didLaunch(app) } else { dismiss?() }
     }
 
     func launchSelection() {
@@ -314,6 +346,7 @@ final class LaunchpadStore {
         if folder.apps.isEmpty && openFolderID != id {
             entries.remove(at: i) // an empty folder disappears once it's closed
         } else {
+            guard entries[i].folder != folder else { return }
             entries[i] = .folder(folder)
         }
         save()
@@ -376,26 +409,12 @@ final class LaunchpadStore {
 
     private(set) var undoEntries: [LayoutEntry]?
 
-    /// Replaces the layout with the given folders, then every remaining app alphabetically.
     func applyOrganization(_ plan: [Folder], keepExistingFolders: Bool) {
+        let updated = Organizer.arranged(entries, plan: plan, keepExisting: keepExistingFolders)
+        guard updated != entries else { return }
         undoEntries = entries
-        var folders: [Folder] = keepExistingFolders ? entries.compactMap(\.folder) : []
-        let planned = Set(plan.flatMap(\.apps))
-        for i in folders.indices { folders[i].apps.removeAll { planned.contains($0) } }
-        for proposal in plan {
-            if let i = folders.firstIndex(where: { $0.name.localizedCaseInsensitiveCompare(proposal.name) == .orderedSame }) {
-                folders[i].apps += proposal.apps
-            } else {
-                folders.append(proposal)
-            }
-        }
-        folders.removeAll { $0.apps.isEmpty }
-        folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        let inFolders = Set(folders.flatMap(\.apps))
-        let loose = apps.values.filter { !inFolders.contains($0.id) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        entries = folders.map { .folder($0) } + loose.map { .app($0.id) }
-        currentPage = 0
+        entries = updated
+        currentPage = min(currentPage, pageCount - 1)
         save()
     }
 
@@ -422,8 +441,8 @@ final class LaunchpadStore {
 
     private func suggestedFolderName(for paths: [String]) -> String {
         let names = Set(paths.compactMap { apps[$0] }.map(Organizer.folderName(for:)))
-        if names.count == 1, let name = names.first, name != Organizer.other { return name }
-        return "Folder"
+        if names.count == 1, let name = names.first, name != Organizer.other { return L(name) }
+        return L("New Folder")
     }
 
 }

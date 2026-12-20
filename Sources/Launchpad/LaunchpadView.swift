@@ -2,22 +2,21 @@ import SwiftUI
 
 struct LaunchpadView: View {
     @Bindable var store: LaunchpadStore
-    @FocusState private var searchFocused: Bool
+    @State private var searchFocused = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropTargeted = false
     private var prefs: Preferences { .shared }
 
-    /// Move the glass, heading and all rows as one surface. No per-icon
-    /// matching across the scroll clip, which could hide icons mid-flight.
+    // Capture the original cell before the background grid recedes.
     private func folderTransition(_ folder: Folder, layout: GridLayout, viewport: CGSize) -> AnyTransition {
-        let key = LaunchpadStore.frameKey(LayoutEntry.folder(folder).id, inFolder: false)
-        guard !reduceMotion, let frame = store.cellFrames[key],
+        guard !reduceMotion, let frame = store.folderSourceFrame,
               frame.intersects(CGRect(origin: .zero, size: viewport)) else { return .opacity }
         let center = LaunchpadStore.iconCenter(in: frame, iconSize: layout.iconSize)
-        let scale = min(0.26, max(0.09, layout.iconSize * 0.86 / FolderOverlay.width(for: folder, layout: layout)))
-        return .scale(scale: scale)
-            .combined(with: .offset(x: center.x - viewport.width / 2, y: center.y - viewport.height / 2))
-            .combined(with: .opacity)
+        let offset = CGSize(width: center.x - viewport.width / 2, height: center.y - viewport.height / 2)
+        let width = FolderLayout(count: folder.apps.count, layout: layout).width
+        let scale = min(0.28, max(0.06, layout.iconSize * 0.86 / width))
+        return .modifier(active: FolderReveal(origin: offset, initialScale: scale, progress: 0),
+                         identity: FolderReveal(origin: offset, initialScale: scale, progress: 1))
     }
 
     var body: some View {
@@ -44,26 +43,29 @@ struct LaunchpadView: View {
                     }
 
                 VStack(spacing: 0) {
-                    SearchField(text: $store.query, focused: $searchFocused, focusRequest: store.searchFocusRequest)
+                    SearchField(text: $store.query, focused: $searchFocused)
                         .padding(.top, layout.topInset)
                         .frame(height: layout.topInset + 44, alignment: .bottom)
 
-                    Group {
+                    ZStack {
                         if store.query.isEmpty {
                             PagedGrid(store: store, layout: layout, width: geo.size.width)
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 1.018)))
                         } else {
                             SearchResults(store: store, layout: layout)
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.982, anchor: .top)))
                         }
                     }
                     .frame(maxHeight: .infinity)
+                    .animation(.easeOut(duration: reduceMotion ? 0.1 : 0.17), value: store.query.isEmpty)
 
                     PageDots(store: store)
                         .opacity(store.query.isEmpty && store.pageCount > 1 ? 1 : 0)
+                        .animation(.easeOut(duration: 0.12), value: store.query.isEmpty)
                         .frame(height: 48)
                         .padding(.bottom, store.screenInsets.bottom)
                 }
-                .scaleEffect(reduceMotion ? 1 : (store.isShown ? (store.openFolderID != nil ? 0.96 : 1) : 1.06))
-                .opacity(store.isShown ? 1 : 0)
+                .scaleEffect(!reduceMotion && store.openFolderID != nil ? 0.96 : 1)
                 // Blur can't be captured offscreen, so screenshots fade the grid behind overlays instead.
                 .opacity(Screenshots.isRendering && (store.openFolderID != nil || store.showingOrganizer) ? 0.03 : 1)
 
@@ -115,7 +117,7 @@ struct LaunchpadView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .padding(.trailing, 28 + store.screenInsets.trailing)
                 .padding(.top, layout.topInset + 44 - 14 - 20)
-                .opacity(store.isShown && store.openFolderID == nil && !store.showingOrganizer ? 1 : 0)
+                .opacity(store.openFolderID == nil && !store.showingOrganizer ? 1 : 0)
 
                 if let drag = store.drag {
                     DragGhost(store: store, drag: drag)
@@ -143,7 +145,7 @@ struct LaunchpadView: View {
                 withAnimation(.snappy(duration: 0.2)) { dropTargeted = targeted }
             }
             .animation(reduceMotion ? .easeOut(duration: 0.14) :
-                        .spring(duration: store.openFolderID == nil ? 0.29 : 0.37, bounce: 0.045),
+                        .spring(duration: store.openFolderID == nil ? 0.25 : 0.34, bounce: 0.025),
                        value: store.openFolderID)
             .onAppear { store.viewportWidth = geo.size.width }
             .onChange(of: geo.size.width) { _, width in store.viewportWidth = width }
@@ -151,6 +153,12 @@ struct LaunchpadView: View {
         .ignoresSafeArea()
         // The field isn't focused up front, so no caret blinks in the empty bar; typing focuses it
         // (see LauncherController.typeIntoSearch) and clearing the search lets go again.
+        .onChange(of: store.openFolderID) { _, id in
+            if id != nil { searchFocused = false }
+        }
+        .onChange(of: store.showingOrganizer) { _, visible in
+            if visible { searchFocused = false }
+        }
         .onChange(of: store.query) { _, query in if query.isEmpty { searchFocused = false } }
     }
 }
@@ -173,96 +181,73 @@ private struct DropHint: View {
 
 struct SearchField: View {
     @Binding var text: String
-    var focused: FocusState<Bool>.Binding
-    /// Changes when typing starts elsewhere; the field then takes focus with the caret after the typed text.
-    var focusRequest: Int
-    @State private var selection: TextSelection?
+    @Binding var focused: Bool
     @State private var hovering = false
-    @Namespace private var glyph
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    private var active: Bool { focused.wrappedValue || !text.isEmpty }
+    private var active: Bool { focused || !text.isEmpty }
 
     var body: some View {
-        // Launchpad's search: a compact rounded rectangle whose L("Search") prompt sits centered while idle,
-        // then slides to the leading edge once you click or type.
-        ZStack {
-            if !active {
-                HStack(spacing: 5) {
-                    magnifier
-                    Text(L("Search"))
-                        .font(.system(size: 13, weight: .regular))
-                }
-                .foregroundStyle(.white.opacity(hovering ? 0.75 : 0.6))
-                .allowsHitTesting(false)
-            }
+        ZStack(alignment: active ? .leading : .center) {
             HStack(spacing: 6) {
-                if active {
-                    magnifier.foregroundStyle(.white.opacity(0.8))
-                }
-                ZStack(alignment: .leading) {
-                    if focused.wrappedValue && text.isEmpty {
-                        Text(L("Search"))
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(.white.opacity(0.45))
-                            .allowsHitTesting(false)
-                    }
-                    TextField("", text: $text, selection: $selection)
-                        .textFieldStyle(.plain)
-                        .focused(focused)
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(.white)
-                }
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .medium))
+                if !active { Text(L("Search")).font(.system(size: 14)) }
+            }
+            .foregroundStyle(.white.opacity(active || hovering ? 0.95 : 0.82))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            HStack(spacing: 5) {
+                SearchEditor(text: $text, focused: $focused)
+                    .frame(maxWidth: .infinity)
+                    .padding(.leading, active ? 22 : 0)
                 if !text.isEmpty {
-                    Button { text = "" } label: {
+                    Button { text = ""; focused = false } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.white.opacity(0.6))
-                            .contentShape(Circle())
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .frame(width: 22, height: 26)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L("Clear Search"))
                     .help(L("Clear Search"))
-                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+                    .transition(.opacity)
                 }
             }
         }
-        .padding(.horizontal, 9)
-        .frame(width: 260, height: 30)
-        .contentShape(.rect(cornerRadius: 9, style: .continuous))
-        .launchpadGlass(.regular.tint(.white.opacity(active ? 0.16 : hovering ? 0.12 : 0.08)),
-                        in: .rect(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(.white.opacity(active ? 0.28 : 0), lineWidth: 1)
-        )
+        .padding(.horizontal, 12)
+        .frame(width: active && !reduceMotion ? 296 : 260, height: 34)
+        .background {
+            if reduceTransparency {
+                Capsule().fill(Color(white: 0.19))
+            } else {
+                Color.black.opacity(active ? 0.18 : 0.12)
+                    .clipShape(Capsule())
+                    .launchpadGlass(.regular, in: .capsule)
+            }
+        }
+        .overlay(Capsule().strokeBorder(.white.opacity(active ? 0.38 : hovering ? 0.26 : 0.14), lineWidth: 1))
         .onHover { hovering = $0 }
-        .animation(.snappy(duration: 0.22), value: active)
-        .animation(.snappy(duration: 0.18), value: text.isEmpty)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onChange(of: focusRequest) { focusAtEnd() }
-        // Focusing a text field selects its contents; put the caret after them so the next key appends.
-        .onChange(of: focused.wrappedValue) { _, isFocused in if isFocused { selection = TextSelection(insertionPoint: text.endIndex) } }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: active)
+        .animation(.easeOut(duration: 0.12), value: hovering)
         .environment(\.colorScheme, .dark)
-    }
-
-    private var magnifier: some View {
-        Image(systemName: "magnifyingglass")
-            .font(.system(size: 12, weight: .medium))
-            .matchedGeometryEffect(id: "magnifier", in: glyph)
-    }
-
-    private func focusAtEnd() {
-        selection = TextSelection(insertionPoint: text.endIndex)
-        focused.wrappedValue = true
     }
 }
 
 struct SearchResults: View {
     let store: LaunchpadStore
     let layout: GridLayout
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let results = store.searchResults
-        if results.isEmpty {
+        if results.isEmpty && store.preparingSearch {
+            ProgressView().controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if results.isEmpty {
             VStack(spacing: 6) {
                 Text(L("No Results"))
                     .font(.system(size: 20, weight: .medium))
@@ -275,21 +260,33 @@ struct SearchResults: View {
             .frame(maxWidth: 400)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(layout.cell.width), spacing: 0), count: layout.columns), spacing: 0) {
-                    ForEach(Array(results.enumerated()), id: \.element.id) { index, app in
-                        AppCell(app: app, iconSize: layout.iconSize, highlighted: index == store.selection)
-                            .frame(width: layout.cell.width, height: layout.cell.height)
-                            .contentShape(Rectangle())
-                            .onTapGesture { store.launch(app) }
-                            .onHover { if $0 { store.selection = index } }
-                            .contextMenu { AppMenu(store: store, app: app, folderID: nil) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(layout.cell.width), spacing: 0), count: layout.columns), spacing: 0) {
+                        ForEach(Array(results.enumerated()), id: \.element.id) { index, app in
+                            AppCell(app: app, iconSize: layout.iconSize, highlighted: index == store.selection)
+                                .frame(width: layout.cell.width, height: layout.cell.height)
+                                .contentShape(Rectangle())
+                                .onTapGesture { store.launch(app) }
+                                .transition(.opacity)
+                                .contextMenu { AppMenu(store: store, app: app, folderID: nil) }
+                        }
+                    }
+                    .frame(width: layout.gridSize.width)
+                    .padding(.top, 30)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: results.map(\.id))
+                }
+                .scrollIndicators(.never)
+                .onChange(of: store.query) { _, _ in
+                    if let first = results.first { proxy.scrollTo(first.id, anchor: .top) }
+                }
+                .onChange(of: store.selection) { _, index in
+                    guard results.indices.contains(index) else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                        proxy.scrollTo(results[index].id)
                     }
                 }
-                .frame(width: layout.gridSize.width)
-                .padding(.top, 30)
             }
-            .scrollIndicators(.never)
         }
     }
 }
@@ -331,21 +328,22 @@ struct PageView: View {
     let entries: [LayoutEntry]
     let layout: GridLayout
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        VStack(spacing: 0) {
-            ForEach(0..<layout.rows, id: \.self) { row in
-                HStack(spacing: 0) {
-                    ForEach(0..<layout.columns, id: \.self) { col in
-                        let i = row * layout.columns + col
-                        if i < entries.count {
-                            EntryCell(store: store, entry: entries[i], layout: layout)
-                        } else {
-                            Color.clear.frame(width: layout.cell.width, height: layout.cell.height)
-                        }
-                    }
-                }
+        // Identity follows each app across rows. Empty slots still occupy the full grid
+        // in the drag engine, but don't require any views or hit-test regions.
+        ZStack(alignment: .topLeading) {
+            Color.clear.allowsHitTesting(false)
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                EntryCell(store: store, entry: entry, layout: layout, page: page)
+                    .offset(x: CGFloat(index % layout.columns) * layout.cell.width,
+                            y: CGFloat(index / layout.columns) * layout.cell.height)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.245, bounce: 0.025), value: index)
+                    .transition(.opacity)
             }
         }
+        .frame(width: layout.gridSize.width, height: layout.gridSize.height)
         // The exact slot grid, so drags can snap to slots (including empty ones).
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { store.pageGridFrames[page] = $0 }
         .frame(maxHeight: .infinity, alignment: .center)
@@ -356,12 +354,15 @@ struct EntryCell: View {
     let store: LaunchpadStore
     let entry: LayoutEntry
     let layout: GridLayout
+    let page: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let isTarget = store.folderTargetID == entry.id
         let isDragged = store.drag?.id == entry.id
         content(isTarget: isTarget)
-            .wiggle(store.isEditing && !isDragged, seed: entry.id)
+            .wiggle(!reduceMotion && store.isEditing && page == store.currentPage &&
+                    store.openFolderID == nil && !isDragged && !isTarget, seed: entry.id)
             .opacity(isDragged ? 0 : 1) // the floating copy stands in while dragging
             .frame(width: layout.cell.width, height: layout.cell.height)
             // Where the dragged icon will land when released.
@@ -381,7 +382,8 @@ struct EntryCell: View {
         switch entry {
         case .app(let path):
             if let app = store.apps[path] {
-                AppCell(app: app, iconSize: layout.iconSize, highlighted: false, mergeTarget: isTarget)
+                AppCell(app: app, iconSize: layout.iconSize, highlighted: false, mergeTarget: isTarget,
+                        feedbackEnabled: !store.isEditing && store.drag == nil)
             }
         case .folder(let folder):
             FolderCell(store: store, folder: folder, iconSize: layout.iconSize, highlighted: isTarget,
@@ -435,27 +437,105 @@ struct AppMenu: View {
 
 // MARK: - Cells
 
+extension EnvironmentValues {
+    @Entry var launchingAppID: String? = nil
+}
+
+/// Only transform the artwork. Label layout, drop geometry and hit regions stay fixed.
+private struct IconFeedback: ViewModifier {
+    let enabled: Bool
+    var appID: String?
+    @Environment(\.launchingAppID) private var launchingAppID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    @GestureState private var pressing = false
+
+    private enum Phase {
+        case idle, hover, press, launch
+
+        var scale: CGFloat {
+            switch self {
+            case .idle: 1
+            case .hover: 1.026
+            case .press: 0.954
+            case .launch: 1.085
+            }
+        }
+
+        var brightness: Double {
+            switch self {
+            case .idle: 0
+            case .hover: 0.026
+            case .press: -0.105
+            case .launch: 0.085
+            }
+        }
+    }
+
+    private var phase: Phase {
+        if let appID, launchingAppID == appID { return .launch }
+        guard enabled, launchingAppID == nil else { return .idle }
+        if pressing { return .press }
+        return hovering ? .hover : .idle
+    }
+
+    func body(content: Content) -> some View {
+        let state = phase
+        content
+            .scaleEffect(reduceMotion ? 1 : state.scale)
+            .brightness(state.brightness)
+            .animation(enabled ? .easeOut(duration: state == .press ? 0.055 : 0.12) : nil, value: state)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+            // Observe the initial hold without taking ownership of taps, scrolling or arrangement.
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.5, maximumDistance: 4)
+                    .updating($pressing) { down, state, _ in state = down },
+                isEnabled: enabled
+            )
+    }
+}
+
+/// A stationary rim keeps the drop target legible even with reduced motion.
+private struct DropRim: View {
+    let size: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+            .strokeBorder(.white.opacity(0.74), lineWidth: 1.5)
+            .frame(width: size, height: size)
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.90).combined(with: .opacity))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 struct AppCell: View {
     let app: AppInfo
     let iconSize: CGFloat
     var highlighted = false
     var mergeTarget = false
-    @State private var hovering = false
+    var feedbackEnabled = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: GridLayout.titleGap) {
             ZStack {
                 if mergeTarget {
-                    // Same shape the new folder will have, so the icon sits concentrically inside it.
                     Color.clear
                         .frame(width: iconSize, height: iconSize)
-                        .launchpadGlass(.regular, in: .rect(cornerRadius: iconSize * 0.24, style: .continuous))
+                        .modifier(FolderGlass(radius: iconSize * 0.24, compact: true))
+                        .overlay { DropRim(size: iconSize) }
+                        .transition(.opacity)
                 }
                 Image(nsImage: IconCache.shared.icon(for: app.id))
                     .resizable()
                     .interpolation(.high)
                     .frame(width: iconSize, height: iconSize)
-                    .scaleEffect(mergeTarget ? 0.7 : (hovering ? 1.05 : 1))
+                    .scaleEffect(mergeTarget && !reduceMotion ? 0.60 : 1)
+                    .offset(x: mergeTarget && !reduceMotion ? -iconSize * 0.15 : 0)
+                    .modifier(IconFeedback(enabled: feedbackEnabled && !mergeTarget, appID: app.id))
             }
             .frame(width: iconSize, height: iconSize)
             Text(app.name)
@@ -473,8 +553,41 @@ struct AppCell: View {
                 RoundedRectangle(cornerRadius: 18).fill(.white.opacity(0.18))
             }
         }
-        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
-        .animation(.spring(duration: 0.25), value: mergeTarget)
+        .animation(reduceMotion ? .easeOut(duration: 0.10) : .spring(duration: 0.21, bounce: 0.055), value: mergeTarget)
+    }
+}
+
+/// One material surface per folder, never per miniature or per page.
+struct FolderGlass: ViewModifier {
+    let radius: CGFloat
+    var compact = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.displayScale) private var scale
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let highContrast = contrast == .increased
+        content.background {
+            ZStack {
+                if reduceTransparency {
+                    shape.fill(Color(white: compact ? 0.28 : 0.16))
+                } else {
+                    Color.clear
+                        .launchpadGlass(.regular.tint(.black.opacity(compact ? 0.08 : 0.18)), in: shape)
+                    shape.fill(LinearGradient(colors: [
+                        .white.opacity(compact ? 0.14 : 0.07), .clear,
+                        .black.opacity(compact ? 0.05 : 0.11)
+                    ], startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+                shape.strokeBorder(LinearGradient(colors: [
+                    .white.opacity(highContrast ? 0.85 : 0.48),
+                    .white.opacity(highContrast ? 0.55 : 0.12)
+                ], startPoint: .top, endPoint: .bottom), lineWidth: highContrast ? 1.5 : 1 / scale)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
     }
 }
 
@@ -482,43 +595,26 @@ struct FolderIcon: View {
     let store: LaunchpadStore
     let folder: Folder
     let size: CGFloat
+    @Environment(\.displayScale) private var scale
 
     var body: some View {
-        // Concentric geometry: each tile's corner radius is the folder's radius minus the padding,
-        // so the inner corners run parallel to the outer ones.
-        // Solve for the padding p that makes both hold:
-        //   tileRadius = outerRadius - p          (concentric corners)
-        //   tileRadius = k * tile                 (tiles keep an app-icon squircle shape)
-        //   tile = (side - 2p - 2 * gap) / 3
-        let side = size * 0.86
-        let outerRadius = side * 0.24
-        let gap = side * 0.045
-        let k: CGFloat = 0.33
-        let padding = (outerRadius - k * (side - 2 * gap) / 3) / (1 - 2 * k / 3)
-        let tile = (side - padding * 2 - gap * 2) / 3
-        let tileRadius = outerRadius - padding
-        let apps = Array(folder.apps.prefix(9))
-
-        VStack(spacing: gap) {
-            ForEach(0..<3, id: \.self) { row in
-                HStack(spacing: gap) {
-                    ForEach(0..<3, id: \.self) { col in
-                        let i = row * 3 + col
-                        if i < apps.count {
-                            MiniIcon(path: apps[i], size: tile, radius: tileRadius)
-                        } else {
-                            Color.clear.frame(width: tile, height: tile)
-                        }
-                    }
-                }
+        // Snap all three columns to the same pixel pitch, including on non-Retina screens.
+        let side = (size * 0.86 * scale).rounded() / scale
+        let gap = max(1, (side * 0.043 * scale).rounded()) / scale
+        let tile = max(1, ((side * 0.75 - 2 * gap) * scale / 3).rounded()) / scale
+        let inset = ((side - 3 * tile - 2 * gap) * scale / 2).rounded() / scale
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            ForEach(Array(folder.apps.prefix(9).enumerated()), id: \.element) { index, path in
+                MiniIcon(path: path, size: tile, radius: tile * 0.245)
+                    .offset(x: inset + CGFloat(index % 3) * (tile + gap),
+                            y: inset + CGFloat(index / 3) * (tile + gap))
             }
         }
-        .frame(width: side, height: side) // grid fills from the top-left, like the original
-        .background {
-            Color.clear
-                .launchpadGlass(.regular, in: .rect(cornerRadius: outerRadius, style: .continuous))
-        }
+        .frame(width: side, height: side)
+        .modifier(FolderGlass(radius: side * 0.24, compact: true))
         .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
@@ -545,7 +641,7 @@ struct FolderCell: View {
     let iconSize: CGFloat
     var highlighted = false
     var isOpen = false
-    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: GridLayout.titleGap) {
@@ -557,7 +653,11 @@ struct FolderCell: View {
                     FolderIcon(store: store, folder: folder, size: iconSize)
                 }
             }
-            .scaleEffect(highlighted ? 1.15 : (hovering ? 1.05 : 1))
+            .overlay {
+                if highlighted && !isOpen { DropRim(size: iconSize * 0.86) }
+            }
+            .scaleEffect(highlighted && !reduceMotion ? 1.105 : 1)
+            .modifier(IconFeedback(enabled: !highlighted && !isOpen && !store.isEditing && store.drag == nil))
             .frame(width: iconSize, height: iconSize)
             Text(folder.name)
                 .font(.system(size: GridLayout.fontSize, weight: .regular))
@@ -569,8 +669,7 @@ struct FolderCell: View {
                 .frame(height: GridLayout.titleHeight(GridLayout.fontSize))
         }
         .padding(2)
-        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
-        .animation(.spring(duration: 0.25), value: highlighted)
+        .animation(reduceMotion ? .easeOut(duration: 0.10) : .spring(duration: 0.21, bounce: 0.055), value: highlighted)
     }
 }
 
@@ -583,22 +682,11 @@ struct FolderOverlay: View {
     @FocusState private var nameFocused: Bool
     @State private var addingApps = false
 
-    private static func columnCount(_ folder: Folder, layout: GridLayout) -> Int {
-        let count = max(folder.apps.count, 1)
-        let maximum = max(3, min(6, layout.columns - 1))
-        return min(count, min(maximum, max(3, Int(Double(count).squareRoot().rounded(.up)))))
-    }
-
-    static func width(for folder: Folder, layout: GridLayout, addingApps: Bool = false) -> CGFloat {
-        let grid = CGFloat(columnCount(folder, layout: layout)) * min(layout.cell.width, 150)
-        return min(max(grid + 60, addingApps ? 600 : 420), layout.gridSize.width + 160)
-    }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let columns = Self.columnCount(folder, layout: layout)
-        let cell = CGSize(width: min(layout.cell.width, 150), height: min(layout.cell.height, 150))
-        let totalRows = (folder.apps.count + columns - 1) / columns
-        let visibleRows = max(1, min(totalRows, Int(layout.gridSize.height * 0.7 / cell.height)))
+        let grid = FolderLayout(count: folder.apps.count, layout: layout)
+        let cell = grid.cell
         VStack(spacing: 18) {
             TextField(L("Folder Name"), text: Binding(
                 get: { folder.name },
@@ -609,9 +697,11 @@ struct FolderOverlay: View {
             .font(.system(size: 24, weight: .regular))
             .foregroundStyle(.white)
             .focused($nameFocused)
-            .frame(maxWidth: 360)
+            .onSubmit { nameFocused = false }
+            .padding(.horizontal, 42)
+            .frame(maxWidth: .infinity)
             .overlay(alignment: .trailing) {
-                Button { withAnimation(.spring(duration: 0.3)) { addingApps.toggle() } } label: {
+                Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { addingApps.toggle() } } label: {
                     Image(systemName: addingApps ? "checkmark" : "plus")
                         .font(.system(size: 14, weight: .semibold))
                         .frame(width: 30, height: 30)
@@ -619,54 +709,46 @@ struct FolderOverlay: View {
                 .buttonStyle(.plain)
                 .launchpadGlass(.regular.interactive(), in: .circle)
                 .help(addingApps ? L("Done Adding") : L("Add Apps"))
-                .offset(x: 44)
             }
 
             if addingApps {
                 AddAppsPicker(store: store, folderID: folder.id) {
-                    withAnimation(.spring(duration: 0.3)) { addingApps = false }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { addingApps = false }
                 }
                 .transition(.opacity)
             } else if folder.apps.isEmpty {
                 Text(L("Drag apps here, or click + to add some."))
                     .foregroundStyle(.secondary)
                     .frame(height: 80)
-            }
-
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell.width), spacing: 0), count: columns), spacing: 0) {
-                    ForEach(folder.apps, id: \.self) { path in
-                        if let app = store.apps[path] {
-                            let size = min(layout.iconSize, cell.width * 0.7)
-                            AppCell(app: app, iconSize: size)
-                                .wiggle(store.isEditing && store.drag?.id != path, seed: path)
-                                .opacity(store.drag?.id == path ? 0 : 1)
-                                .frame(width: cell.width, height: cell.height)
-                                .overlay { if store.drag?.id == path { LandingSlot(iconSize: size) } }
-                                .contentShape(Rectangle())
-                                .onTapGesture { if !store.isEditing { store.launch(app) } }
-                                .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                                    withAnimation(.spring(duration: 0.3)) { store.isEditing = true }
-                                })
-                                .arrangeGesture(store, id: path, source: .folder(folder.id), iconSize: size)
-                                .reportsFrame(LaunchpadStore.frameKey(path, inFolder: true), to: store)
-                                .contextMenu { AppMenu(store: store, app: app, folderID: folder.id) }
-                        }
+            } else {
+                FolderPages(store: store, pager: store.folderPager, folder: folder, columns: grid.columns, rows: grid.rows, cell: cell) { path in
+                    if let app = store.apps[path] {
+                        let size = min(layout.iconSize, cell.width * 0.7)
+                        AppCell(app: app, iconSize: size, feedbackEnabled: !store.isEditing && store.drag == nil)
+                            .wiggle(store.isEditing && store.drag?.id != path, seed: path)
+                            .opacity(store.drag?.id == path ? 0 : 1)
+                            .frame(width: cell.width, height: cell.height)
+                            .overlay { if store.drag?.id == path { LandingSlot(iconSize: size) } }
+                            .contentShape(Rectangle())
+                            .onTapGesture { if !store.isEditing { store.launch(app) } }
+                            .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                                withAnimation(.spring(duration: 0.3)) { store.isEditing = true }
+                            })
+                            .arrangeGesture(store, id: path, source: .folder(folder.id), iconSize: size)
+                            .reportsFrame(LaunchpadStore.frameKey(path, inFolder: true), to: store)
+                            .contextMenu { AppMenu(store: store, app: app, folderID: folder.id) }
                     }
                 }
-                .folderDragGrid(store: store, columns: columns, cell: cell)
             }
-            .scrollIndicators(.never)
-            .frame(height: CGFloat(visibleRows) * cell.height)
-            .folderDragViewport(store: store)
         }
-        .padding(30)
-        .frame(width: Self.width(for: folder, layout: layout, addingApps: addingApps))
-        .background {
-            Color.clear
-                .launchpadGlass(.regular, in: .rect(cornerRadius: 40, style: .continuous))
+        .padding(.horizontal, 30)
+        .padding(.vertical, 24)
+        .frame(width: addingApps ? max(600, grid.width) : grid.width)
+        .modifier(FolderGlass(radius: 40))
+        .contentShape(.rect(cornerRadius: 40, style: .continuous))
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { frame in
+            if store.openFolderID == folder.id { store.folderPanelFrame = frame }
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { store.folderPanelFrame = $0 }
         .onDisappear { if store.openFolderID == nil { store.folderPanelFrame = .zero } }
         .environment(\.colorScheme, .dark)
         .onChange(of: nameFocused) { _, focused in store.editingFolderName = focused }
@@ -693,7 +775,7 @@ struct PageDots: View {
                     .frame(width: 7, height: 7)
                     .contentShape(Rectangle().inset(by: -6))
                     .onTapGesture {
-                        withAnimation(.snappy(duration: 0.32)) { store.goToPage(page) }
+                        withAnimation(PageInput.animation(from: store.currentPage, to: page)) { store.goToPage(page) }
                     }
             }
         }

@@ -39,7 +39,7 @@ import Foundation
     store.beginDrag(items[0].id, source: .grid, at: .zero, iconSize: 72)
     store.moveEntry(items[0].id, toIndex: 36)
     store.goToPage(1)
-    store.cancelDrag()
+    store.cancelDrag(mouseDown: false)
     #expect(store.entries == items)
     #expect(store.currentPage == 0)
     store.beginDrag(items[0].id, source: .grid, at: .zero, iconSize: 72)

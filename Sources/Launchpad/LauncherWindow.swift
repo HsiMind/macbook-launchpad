@@ -1,25 +1,30 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import Carbon.HIToolbox
 import UniformTypeIdentifiers
 
 @MainActor @Observable
-private final class PinchPresentation {
-    var amount: CGFloat = 1
+private final class GridPresentation {
+    var amount: CGFloat = 0
+    var launchingAppID: String?
 }
 
 private struct InteractiveGrid: View {
     let store: LaunchpadStore
-    let pinch: PinchPresentation
+    let pinch: GridPresentation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         LaunchpadView(store: store)
-            .scaleEffect(reduceMotion ? 1 : 1 + 0.18 * (1 - pinch.amount))
+            .environment(\.launchingAppID, pinch.launchingAppID)
+            .scaleEffect(PresentationMotion.scale(pinch.amount, reduceMotion: reduceMotion,
+                                                   launching: pinch.launchingAppID != nil))
     }
 }
 
 final class LauncherPanel: NSPanel {
+    weak var searchField: NSTextField?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
@@ -29,16 +34,17 @@ final class LauncherPanel: NSPanel {
 final class LauncherController {
     let store: LaunchpadStore
     private let panel: LauncherPanel
-    private let pinch = PinchPresentation()
+    private let pinch = GridPresentation()
     private var openingPinch: Bool?
+    private var pinchStart: CGFloat = 0
     private let wallpaper = DesktopWallpaper()
     private var monitors: [Any] = []
-    private var motion = PageMotion()
+    private let pageInput = PageInput()
     private var focusCheck: Task<Void, Never>?
     private var focusGeneration = 0
-    private var wheelEnd: Task<Void, Never>?
-    private var transition = 0
-    private var lastWheelPage = Date.distantPast
+    private var displayLink: CADisplayLink?
+    private var activeMotion: (curve: PresentationMotion, start: CFTimeInterval)?
+    private var completionFallback: Task<Void, Never>?
     private var hiding = false
     private var optionJiggle = false
 
@@ -64,8 +70,14 @@ final class LauncherController {
         host.sizingOptions = []
         host.safeAreaRegions = []
         panel.contentView = host
+        if let screen = NSScreen.main { wallpaper.refresh(for: screen) }
 
         store.cancelPaging = { [weak self] in self?.resetPaging() }
+        store.didLaunch = { [weak self] app in
+            guard let self, self.presented else { return }
+            self.pinch.launchingAppID = app.id
+            self.hide()
+        }
         store.dismiss = { [weak self] in self?.hide() }
         store.chooseApps = { [weak self] in self?.chooseApps() }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged),
@@ -77,13 +89,13 @@ final class LauncherController {
     func toggle() { isVisible ? hide() : show() }
 
     private func resetPaging() {
-        wheelEnd?.cancel()
-        motion = PageMotion()
+        pageInput.cancel()
         store.swipeOffset = 0
     }
 
     private func resetInput() {
         resetPaging()
+        store.folderPager.cancelMotion()
         optionJiggle = false
         store.cancelDrag()
         store.isEditing = false
@@ -155,24 +167,20 @@ final class LauncherController {
                 show(interactive: true)
                 guard panel.isVisible else { return }
             }
+            stopTransition()
+            pinchStart = pinch.amount
             openingPinch = opening
             panel.ignoresMouseEvents = true
         case .progress(let value):
             guard let opening = openingPinch else { return }
-            let amount = opening ? value : 1 - value
-            pinch.amount = amount
-            panel.alphaValue = amount
+            present(PresentationMotion.interactive(from: pinchStart, opening: opening, progress: value))
         case .ended(let commit):
             guard let opening = openingPinch else { return }
             openingPinch = nil
             panel.ignoresMouseEvents = false
             if opening == commit {
                 if opening { activatePanel() }
-                withAnimation(.spring(duration: 0.24, bounce: 0.04)) { pinch.amount = 1 }
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.15
-                    panel.animator().alphaValue = 1
-                }
+                settle(opening: true)
             } else {
                 hide()
             }
@@ -191,8 +199,9 @@ final class LauncherController {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
             ?? NSScreen.main ?? NSScreen.screens.first else { return }
         focusCheck?.cancel()
-        transition += 1
+        stopTransition()
         hiding = false
+        pinch.launchingAppID = nil
         resetInput()
         fit(to: screen)
 
@@ -203,52 +212,91 @@ final class LauncherController {
         store.swipeOffset = 0
         store.refreshInBackground()
 
-        panel.alphaValue = 0
         openingPinch = nil
         panel.ignoresMouseEvents = interactive
-        pinch.amount = interactive ? 0 : 1
         if interactive {
-            // A tentative pinch must not steal focus from the current application.
-            store.isShown = true
+            present(0)
             panel.orderFrontRegardless()
             return
         }
+        if !panel.isVisible { present(0) }
         activatePanel()
-        withAnimation(.snappy(duration: 0.3)) { store.isShown = true }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
-            panel.animator().alphaValue = 1
+        settle(opening: true)
+    }
+
+    private func present(_ amount: CGFloat) {
+        pinch.amount = min(1, max(0, amount))
+        panel.alphaValue = pinch.amount
+    }
+
+    private func settle(opening: Bool) {
+        stopTransition()
+        let motion = PresentationMotion(from: pinch.amount, opening: opening,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            launching: pinch.launchingAppID != nil)
+        guard motion.duration > 0, let screen = panel.screen else {
+            present(motion.target)
+            if !opening { finishHiding() }
+            return
         }
+        activeMotion = (motion, CACurrentMediaTime())
+        let link = screen.displayLink(target: self, selector: #selector(drawTransition(_:)))
+        displayLink = link
+        link.add(to: .main, forMode: .common)
+        // A disconnected or sleeping display may stop delivering frames mid-close.
+        completionFallback = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(motion.duration + 0.1))
+            guard !Task.isCancelled else { return }
+            self?.completeTransition()
+        }
+    }
+
+    @objc private func drawTransition(_ link: CADisplayLink) {
+        guard link === displayLink, let activeMotion else { return }
+        let elapsed = link.targetTimestamp - activeMotion.start
+        if elapsed >= activeMotion.curve.duration {
+            completeTransition()
+        } else {
+            present(activeMotion.curve.value(at: elapsed))
+        }
+    }
+
+    private func completeTransition() {
+        guard let activeMotion else { return }
+        stopTransition()
+        present(activeMotion.curve.target)
+        if activeMotion.curve.target == 0 { finishHiding() }
+    }
+
+    private func stopTransition() {
+        displayLink?.invalidate()
+        displayLink = nil
+        activeMotion = nil
+        completionFallback?.cancel()
+        completionFallback = nil
     }
 
     func hide() {
         guard panel.isVisible, !hiding else { return }
         openingPinch = nil
-        panel.ignoresMouseEvents = false
+        panel.ignoresMouseEvents = true
         hiding = true
-        transition += 1
-        let token = transition
         focusCheck?.cancel()
         removeMonitors()
         resetInput()
+        if pinch.launchingAppID == nil { store.closeFolder() }
+        settle(opening: false)
+    }
+
+    private func finishHiding() {
+        guard hiding else { return }
+        panel.orderOut(nil)
+        pinch.launchingAppID = nil
         store.closeFolder()
-        withAnimation(.easeIn(duration: 0.16)) {
-            if pinch.amount < 1 { pinch.amount = 0 }
-            store.isShown = false
+        hiding = false
+        if NSApp.isActive && !NSApp.windows.contains(where: { $0.isVisible && $0 !== panel && $0.level == .normal }) {
+            NSApp.hide(nil)
         }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.16
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.hiding, self.transition == token else { return }
-                self.panel.orderOut(nil)
-                self.hiding = false
-                if NSApp.isActive && !NSApp.windows.contains(where: { $0.isVisible && $0 !== self.panel && $0.level == .normal }) {
-                    NSApp.hide(nil) // return focus to the previous app
-                }
-            }
-        })
     }
 
     /// L("Add Application…"): pick apps from anywhere on disk to put on the grid.
@@ -281,7 +329,7 @@ final class LauncherController {
         } as Any)
         // Holding Option jiggles the icons, like the original Launchpad.
         monitors.append(NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            guard let self, event.window === self.panel, !self.store.editingFolderName else { return event }
+            guard let self, event.window === self.panel, !self.store.editingFolderName, !self.store.showingOrganizer else { return event }
             let option = event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .option
             if option != self.optionJiggle, self.store.drag == nil {
                 self.optionJiggle = option
@@ -301,12 +349,26 @@ final class LauncherController {
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
+        // During composition the IME owns Return, Escape, Space and arrow keys.
+        if let editor = panel.firstResponder as? NSTextView, editor.hasMarkedText() { return false }
+        // Let the modal sheet handle Return, Tab and text editing without paging or launching.
+        if store.showingOrganizer && event.keyCode != kVK_Escape { return false }
+        if panel.searchField?.currentEditor() != nil,
+           !event.modifierFlags.intersection([.command, .option, .shift]).isEmpty,
+           [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(Int(event.keyCode)) {
+            return false
+        }
         let searching = !store.query.isEmpty
         let columns = store.gridColumns
         // Leave Control-arrow shortcuts to macOS Spaces and Mission Control.
         if event.modifierFlags.contains(.control),
            [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(Int(event.keyCode)) {
             return false
+        }
+        if store.openFolderID != nil, [kVK_LeftArrow, kVK_RightArrow].contains(Int(event.keyCode)) {
+            guard !store.editingFolderName, !(panel.firstResponder is NSText) else { return false }
+            if store.drag == nil { store.folderPager.step(Int(event.keyCode) == kVK_LeftArrow ? -1 : 1) }
+            return true
         }
         switch Int(event.keyCode) {
         case kVK_Escape:
@@ -318,17 +380,17 @@ final class LauncherController {
             else { hide() }
             return true
         case kVK_LeftArrow where !searching && !store.editingFolderName:
-            withAnimation(.snappy(duration: 0.32)) { store.goToPage(store.currentPage - 1) }
+            finishSwipe(-1)
             return true
         case kVK_RightArrow where !searching && !store.editingFolderName:
-            withAnimation(.snappy(duration: 0.32)) { store.goToPage(store.currentPage + 1) }
+            finishSwipe(1)
             return true
         case kVK_LeftArrow where searching: return moveSelection(-1)
         case kVK_RightArrow where searching: return moveSelection(1)
         case kVK_UpArrow where searching: return moveSelection(-columns)
         case kVK_DownArrow where searching: return moveSelection(columns)
         case kVK_Tab where searching: return moveSelection(event.modifierFlags.contains(.shift) ? -1 : 1)
-        case kVK_Return where searching:
+        case kVK_Return where searching, kVK_ANSI_KeypadEnter where searching:
             store.launchSelection()
             return true
         case kVK_ANSI_Comma where event.modifierFlags.contains(.command):
@@ -342,8 +404,7 @@ final class LauncherController {
         }
     }
 
-    /// Type-to-search: while the search field isn't focused, typed characters go straight into the query and
-    /// the field is asked to take focus, so nothing is lost while focus moves over.
+    /// Route the original first key through AppKit so Chinese composition starts on that key.
     private func typeIntoSearch(_ event: NSEvent) -> Bool {
         guard !(panel.firstResponder is NSText), // a field is already being edited
               store.openFolderID == nil, !store.showingOrganizer,
@@ -354,9 +415,10 @@ final class LauncherController {
               !(store.query.isEmpty && chars.trimmingCharacters(in: .whitespaces).isEmpty)
         else { return false }
         resetPaging()
-        store.query += chars
-        store.searchFocusRequest += 1
-        return true
+        guard let field = panel.searchField, panel.makeFirstResponder(field),
+              let editor = field.currentEditor() else { return false }
+        editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+        return false // the normal keyDown dispatch now reaches the field editor
     }
 
     private func moveSelection(_ delta: Int) -> Bool {
@@ -366,53 +428,23 @@ final class LauncherController {
         return true
     }
 
-    private func finishSwipe(at time: TimeInterval, cancelled: Bool = false) {
-        wheelEnd?.cancel()
-        let step = cancelled ? 0 : motion.step(width: panel.frame.width, at: time)
-        motion = PageMotion()
+    private func finishSwipe(_ step: Int) {
         let target = max(0, min(store.pageCount - 1, store.currentPage + step))
-        let bounce = target == store.currentPage
-        let animation: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? nil : .spring(duration: bounce ? 0.32 : 0.36, bounce: bounce ? 0.14 : 0.035)
-        withAnimation(animation) {
+        withAnimation(PageInput.animation(from: store.currentPage, to: target)) {
+            resetPaging()
             store.goToPage(target)
-            store.swipeOffset = 0
         }
     }
 
     private func handleScroll(_ event: NSEvent) -> Bool {
         guard store.drag == nil, openingPinch == nil else { return true }
-        guard store.query.isEmpty, store.openFolderID == nil, !store.showingOrganizer else {
-            if store.swipeOffset != 0 { finishSwipe(at: event.timestamp, cancelled: true) }
+        if store.openFolderID != nil { return store.folderPager.handleScroll(event) }
+        guard store.query.isEmpty, !store.showingOrganizer, store.pageCount > 1 else {
+            resetPaging()
             return false
         }
-        if event.phase.contains(.cancelled) || event.phase.contains(.ended) {
-            finishSwipe(at: event.timestamp, cancelled: event.phase.contains(.cancelled))
-            return true
-        }
-        guard event.momentumPhase.isEmpty else { return true }
-        let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
-        if event.hasPreciseScrollingDeltas {
-            if event.phase.contains(.began) { motion = PageMotion() }
-            guard event.phase.isEmpty || event.phase.contains(.began) || event.phase.contains(.changed) else { return true }
-            motion.sample(dx: dx, dy: dy, time: event.timestamp)
-            store.swipeOffset = motion.offset(width: panel.frame.width, page: store.currentPage, count: store.pageCount)
-            wheelEnd?.cancel()
-            if event.phase.isEmpty {
-                // Some precision wheels don't emit a terminal event.
-                let time = event.timestamp
-                wheelEnd = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(85))
-                    guard !Task.isCancelled else { return }
-                    self?.finishSwipe(at: time)
-                }
-            }
-            return true
-        }
-        let delta = abs(dx) > abs(dy) ? dx : dy
-        guard abs(delta) > 0.5, Date().timeIntervalSince(lastWheelPage) > 0.26 else { return true }
-        lastWheelPage = Date()
-        withAnimation(.snappy(duration: 0.3)) { store.goToPage(store.currentPage + (delta < 0 ? 1 : -1)) }
-        return true
+        return pageInput.handle(event, width: panel.frame.width, page: store.currentPage,
+                                count: store.pageCount, update: { store.swipeOffset = $0 },
+                                finish: { [weak self] in self?.finishSwipe($0) })
     }
 }

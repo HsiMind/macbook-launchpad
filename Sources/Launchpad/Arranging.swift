@@ -18,6 +18,8 @@ struct DragState: Equatable {
 @MainActor @Observable
 final class DragPointer {
     var location: CGPoint = .zero   // in the "launchpad" coordinate space
+    var absorbing = false
+    var magnet: CGPoint?
     var settling = false            // true while the icon glides into its final slot
 }
 
@@ -39,19 +41,24 @@ extension LaunchpadStore {
         guard drag == nil, !suppressDragUntilMouseDown else { return }
         cancelPaging?()
         dragOrigin = (entries, currentPage)
+        dragStartFolder = openFolderID
+        folderEntryPoint = nil
+        pointer.absorbing = false
+        pointer.magnet = nil
         crossedPage = false
         settleToken += 1
         let inFolder = source != .grid
+        dragFolderPage = inFolder ? folderPager.page : nil
         let frame = cellFrames[Self.frameKey(id, inFolder: inFolder)] ?? CGRect(origin: start, size: .zero)
-        let center = Self.iconCenter(in: frame, iconSize: iconSize)
+        let center = frame.isEmpty ? start : Self.iconCenter(in: frame, iconSize: iconSize)
         folderTargetID = nil
         pointer.location = start
         pointer.settling = false
         drag = DragState(id: id, source: source,
                          grabOffset: CGSize(width: center.x - start.x, height: center.y - start.y), iconSize: iconSize)
         // A scrolled LazyVGrid may recycle the view that started the gesture.
-        if inFolder { followMouseUntilRelease() }
-        if !isEditing { withAnimation(.snappy(duration: 0.25)) { isEditing = true } }
+        if inFolder { folderPager.cancelMotion(); followMouseUntilRelease() }
+        if !isEditing { withAnimation(dragAnimation(0.24)) { isEditing = true } }
     }
 
     func updateDrag(to point: CGPoint) {
@@ -60,10 +67,21 @@ extension LaunchpadStore {
 
         switch current.source {
         case .folder(let folderID):
+            // An edge folder can open far from the cursor. Give the user a corridor
+            // to enter it before treating motion outside as a request to pull back out.
+            if let entry = folderEntryPoint {
+                guard !folderPanelFrame.isEmpty else { return }
+                if !folderPanelFrame.contains(point) {
+                    let center = CGPoint(x: folderPanelFrame.midX, y: folderPanelFrame.midY)
+                    let away = hypot(point.x - center.x, point.y - center.y)
+                    guard away > hypot(entry.x - center.x, entry.y - center.y) + 48 else { return }
+                }
+                folderEntryPoint = nil
+            }
             // Leaving the panel pulls the app out onto the grid and closes the folder, like the original.
             if folderPanelFrame != .zero, !folderPanelFrame.insetBy(dx: -16, dy: -16).contains(point) {
                 cancelPending()
-                withAnimation(.spring(duration: 0.38, bounce: 0.1)) {
+                withAnimation(dragAnimation(0.27)) {
                     removeFromFolder(folderID, app: current.id)
                     closeFolder()
                 }
@@ -73,36 +91,40 @@ extension LaunchpadStore {
                 return
             }
             guard let folder = openFolder, folder.id == folderID else { cancelPending(); return }
-            if let y = folderGeometry.scrollTarget(at: point), scrollFolder != nil {
-                let key = y > folderGeometry.viewport.minY - folderGeometry.grid.minY ? "down" : "up"
-                schedule("scroll:\(key)", after: 0.28, repeatDelay: 0.32) { [weak self] in
-                    guard let self else { return }
-                    guard let target = self.folderGeometry.scrollTarget(at: self.pointer.location) else {
-                        self.cancelPending()
-                        return
+            let direction = folderGeometry.edge(at: point, page: folderPager.page, count: folderPager.count)
+            if direction != 0 {
+                schedule("folderEdge:\(direction)", after: 0.36, repeatDelay: 0.65) { [weak self] in
+                    guard let self, self.openFolderID == folderID else { return }
+                    let pager = self.folderPager
+                    let point = self.pointer.location
+                    guard self.folderGeometry.edge(at: point, page: pager.page, count: pager.count) == direction
+                    else { self.cancelPending(); return }
+                    pager.step(direction)
+                    if let slot = self.folderGeometry.slot(at: point, count: folder.apps.count, page: pager.page) {
+                        withAnimation(self.dragAnimation(0.24)) { self.moveInFolder(folderID, app: current.id, to: slot.index) }
                     }
-                    self.scrollFolder?(target)
+                    if pager.page == 0 || pager.page == pager.count - 1 { self.cancelPending() }
                 }
                 return
             }
-            guard let slot = folderGeometry.slot(at: point, count: folder.apps.count),
+            guard let slot = folderGeometry.slot(at: point, count: folder.apps.count, page: folderPager.page),
                   folder.apps[slot.index] != current.id else { cancelPending(); return }
             schedule("f:\(slot.index)", after: 0.12) { [weak self] in
-                withAnimation(.snappy(duration: 0.24)) { self?.moveInFolder(folderID, app: current.id, to: slot.index) }
+                withAnimation(self?.dragAnimation(0.24)) { self?.moveInFolder(folderID, app: current.id, to: slot.index) }
             }
 
         case .grid:
             let direction = DragPaging.direction(x: point.x, width: viewportWidth, page: currentPage, count: pageCount)
             if direction != 0 {
                 clearFolderTarget()
-                schedule("edge\(direction)", after: 0.38, repeatDelay: 0.68) { [weak self] in
+                schedule("edge\(direction)", after: 0.36, repeatDelay: 0.65) { [weak self] in
                     guard let self else { return }
                     let step = DragPaging.direction(x: self.pointer.location.x, width: self.viewportWidth,
                                                     page: self.currentPage, count: self.pageCount)
                     guard step == direction else { self.cancelPending(); return }
                     self.followMouseUntilRelease()
                     self.crossedPage = true
-                    withAnimation(.spring(duration: 0.34, bounce: 0.04)) {
+                    withAnimation(PageInput.animation(from: self.currentPage, to: self.currentPage + step)) {
                         self.goToPage(self.currentPage + step)
                     }
                     if self.currentPage == 0 || self.currentPage == self.pageCount - 1 { self.cancelPending() }
@@ -115,22 +137,56 @@ extension LaunchpadStore {
             let occupant = slot.index < entries.count ? entries[slot.index].id : nil
             guard occupant != current.id else { cancelPending(); clearFolderTarget(); return }
 
-            let rx = (point.x - slot.rect.minX) / slot.rect.width
-            let ry = (point.y - slot.rect.minY) / slot.rect.height
-            let overIcon = rx > 0.25 && rx < 0.75 && ry > 0.08 && ry < 0.7
-            if let occupant, overIcon, !current.id.hasPrefix("folder:") {
-                if folderTargetID != occupant { clearFolderTarget() }
-                // Resting on an icon's face makes (or adds to) a folder.
-                schedule("merge:\(occupant)", after: 0.4) { [weak self] in
-                    withAnimation(.snappy(duration: 0.22, extraBounce: 0.1)) { self?.folderTargetID = occupant }
+            let center = Self.iconCenter(in: slot.rect, iconSize: current.iconSize)
+            let locked = occupant != nil && folderTargetID == occupant
+            // A wider exit radius prevents tiny corrections from repeatedly arming the target.
+            let radius = min(slot.rect.width, slot.rect.height, current.iconSize * 1.2) * (locked ? 0.48 : 0.36)
+            if let occupant, !current.id.hasPrefix("folder:"),
+               hypot(point.x - center.x, point.y - center.y) <= radius {
+                if locked { return }
+                clearFolderTarget()
+                schedule("merge:\(occupant)", after: 0.30) { [weak self] in
+                    guard let self, self.drag?.id == current.id, self.index(of: occupant) == slot.index else { return }
+                    withAnimation(self.dragAnimation(0.21)) {
+                        self.folderTargetID = occupant
+                        let shift = occupant.hasPrefix("folder:") ? 0 : current.iconSize * 0.22
+                        self.pointer.magnet = CGPoint(x: center.x + shift, y: center.y)
+                    }
+                    if let folder = self.entries[slot.index].folder {
+                        self.schedule("open:\(occupant)", after: 0.42) { [weak self] in
+                            self?.enterFolder(folder.id, target: occupant, dragged: current.id)
+                        }
+                    }
                 }
             } else {
                 clearFolderTarget()
                 let index = min(slot.index, entries.count - 1)
-                schedule("slot:\(index)", after: 0.22) { [weak self] in
-                    withAnimation(.snappy(duration: 0.3)) { self?.moveEntry(current.id, toIndex: index) }
+                schedule("slot:\(index)", after: 0.15) { [weak self] in
+                    guard let self else { return }
+                    withAnimation(self.dragAnimation(0.24)) { self.moveEntry(current.id, toIndex: index) }
                 }
             }
+        }
+    }
+
+    private func dragAnimation(_ duration: Double) -> Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .spring(duration: duration, bounce: 0.035)
+    }
+
+    private func enterFolder(_ id: UUID, target: String, dragged: String) {
+        guard folderTargetID == target, drag?.id == dragged, drag?.source == .grid,
+              let slot = slot(at: pointer.location), entries.indices.contains(slot.index),
+              entries[slot.index].folder?.id == id, index(of: dragged) != nil else { return }
+        followMouseUntilRelease()
+        folderEntryPoint = pointer.location
+        withAnimation(dragAnimation(0.32)) {
+            clearFolderTarget()
+            // All changes are provisional while dragOrigin is present.
+            merge(dragged, into: target)
+            drag?.source = .folder(id)
+            if let position = index(of: target) { goToPage(position / perPage) }
+            openFolderID = id
+            pendingFolderReveal = id
         }
     }
 
@@ -138,38 +194,39 @@ extension LaunchpadStore {
         cancelPending()
         stopFollowingMouse()
         guard let current = drag, !pointer.settling else { return }
-        dragOrigin = nil
+        dragStartFolder = nil
+        dragFolderPage = nil
+        let entering = folderEntryPoint != nil
+        folderEntryPoint = nil
         var landing = cellFrames[Self.frameKey(current.id, inFolder: current.source != .grid)]
-        if case let .folder(id) = current.source, let folder = openFolder, folder.id == id,
-           let slot = folderGeometry.slot(at: pointer.location, count: folder.apps.count) {
+        if !entering, case let .folder(id) = current.source, let folder = openFolder, folder.id == id,
+           let slot = folderGeometry.slot(at: pointer.location, count: folder.apps.count, page: folderPager.page) {
             // A fast release can precede the delayed reorder preview.
-            withAnimation(.snappy(duration: 0.22)) { moveInFolder(id, app: current.id, to: slot.index) }
+            withAnimation(dragAnimation(0.24)) { moveInFolder(id, app: current.id, to: slot.index) }
             landing = slot.rect
         } else if current.source == .grid, let target = folderTargetID {
-            landing = cellFrames[Self.frameKey(target, inFolder: false)]
-            withAnimation(.snappy(duration: 0.3, extraBounce: 0.08)) { merge(current.id, into: target) }
-        } else if current.source == .grid, crossedPage, let grid = pageGridFrames[currentPage],
-                  grid.width > 0, grid.height > 0, !entries.isEmpty {
-            // Use destination geometry even during the slide, before SwiftUI updates the cell frames.
-            let w = grid.width / CGFloat(gridColumns), h = grid.height / CGFloat(gridRows)
-            let left = (viewportWidth - grid.width) / 2
-            let col = min(gridColumns - 1, max(0, Int((pointer.location.x - left) / w)))
-            let row = min(gridRows - 1, max(0, Int((pointer.location.y - grid.minY) / h)))
-            let start = currentPage * perPage
-            let target = min(entries.count - 1, start + row * gridColumns + col)
-            withAnimation(.snappy(duration: 0.24)) { moveEntry(current.id, toIndex: target) }
-            let local = target - start
-            landing = CGRect(x: left + CGFloat(local % gridColumns) * w,
-                             y: grid.minY + CGFloat(local / gridColumns) * h, width: w, height: h)
+            pointer.absorbing = true
+            landing = slot(at: pointer.location)?.rect ?? cellFrames[Self.frameKey(target, inFolder: false)]
+            withAnimation(dragAnimation(0.25)) { merge(current.id, into: target) }
+        } else if current.source == .grid, !entries.isEmpty,
+                  let destination = slot(at: pointer.location, clampToPage: crossedPage) {
+            // Use the destination's resting geometry, including during a page slide.
+            let index = min(entries.count - 1, destination.index)
+            withAnimation(dragAnimation(0.24)) { moveEntry(current.id, toIndex: index) }
+            landing = destination.rect.offsetBy(
+                dx: CGFloat(index % gridColumns - destination.index % gridColumns) * destination.rect.width,
+                dy: CGFloat(index / gridColumns - destination.index / gridColumns) * destination.rect.height)
         }
         goToPage(currentPage)
         folderTargetID = nil
+        dragOrigin = nil
         save()
 
         // Glide the floating icon into its slot, then hand over to the real cell.
-        guard let landing else { drag = nil; return }
+        guard let landing else { pointer.magnet = nil; drag = nil; return }
         let center = Self.iconCenter(in: landing, iconSize: current.iconSize)
-        withAnimation(.snappy(duration: 0.2)) {
+        withAnimation(dragAnimation(0.2)) {
+            pointer.magnet = nil
             pointer.settling = true
             pointer.location = CGPoint(x: center.x - current.grabOffset.width, y: center.y - current.grabOffset.height)
         }
@@ -181,10 +238,21 @@ extension LaunchpadStore {
         }
     }
 
-    func cancelDrag() {
-        if drag != nil && NSEvent.pressedMouseButtons & 1 != 0 { suppressDragUntilMouseDown = true }
+    func cancelDrag(mouseDown: Bool = NSEvent.pressedMouseButtons & 1 != 0) {
+        // A completed drop may still be animating when a new mouse-down arrives.
+        if drag != nil && !pointer.settling && mouseDown { suppressDragUntilMouseDown = true }
         settleToken += 1
+        if dragOrigin != nil, openFolderID != dragStartFolder { openFolderID = nil }
         restoreDragOrigin()
+        dragStartFolder = nil
+        folderEntryPoint = nil
+        pendingFolderReveal = nil
+        pointer.magnet = nil
+        pointer.absorbing = false
+        if let original = dragFolderPage, openFolderID != nil {
+            folderPager.step(original - folderPager.page)
+        }
+        dragFolderPage = nil
         crossedPage = false
         cancelPending()
         stopFollowingMouse()
@@ -218,10 +286,10 @@ extension LaunchpadStore {
 
     /// The grid slot under a point on the current page: its index in `entries` and its rectangle.
     /// Points a little outside the grid clamp to the nearest edge slot.
-    private func slot(at point: CGPoint) -> (index: Int, rect: CGRect)? {
+    private func slot(at point: CGPoint, clampToPage: Bool = false) -> (index: Int, rect: CGRect)? {
         guard var grid = pageGridFrames[currentPage], grid.width > 0, grid.height > 0 else { return nil }
         if crossedPage { grid.origin.x = (viewportWidth - grid.width) / 2 }
-        guard grid.insetBy(dx: -48, dy: -48).contains(point) else { return nil }
+        guard clampToPage || grid.insetBy(dx: -48, dy: -48).contains(point) else { return nil }
         let cellWidth = grid.width / CGFloat(gridColumns), cellHeight = grid.height / CGFloat(gridRows)
         let column = min(max(Int((point.x - grid.minX) / cellWidth), 0), gridColumns - 1)
         let row = min(max(Int((point.y - grid.minY) / cellHeight), 0), gridRows - 1)
@@ -231,7 +299,12 @@ extension LaunchpadStore {
     }
 
     private func clearFolderTarget() {
-        if folderTargetID != nil { withAnimation(.spring(duration: 0.25)) { folderTargetID = nil } }
+        if folderTargetID != nil {
+            withAnimation(dragAnimation(0.17)) {
+                folderTargetID = nil
+                pointer.magnet = nil
+            }
+        }
     }
 
     /// Runs `action` once the pointer has rested on the same target for `delay`.
@@ -292,6 +365,8 @@ private struct Wiggle: ViewModifier {
     let active: Bool
     let seed: String
 
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
     private struct Pose {
         var angle: Double = 0
         var lift: Double = 0
@@ -301,12 +376,12 @@ private struct Wiggle: ViewModifier {
         // Apple's jiggle: a small tilt (about 1.2°) on a roughly half-second cycle, with a slight vertical
         // bob out of step with it. Each icon gets its own period and direction so the grid never moves in
         // lockstep. Keyframes only drive the transform, so nothing is redrawn while it plays.
-        let hash = abs(seed.hashValue)
+        let hash = seed.hashValue.magnitude
         let half = 0.23 + Double(hash % 7) * 0.008          // 0.23 to 0.28 s per swing
         let tilt = (hash % 2 == 0 ? 1.0 : -1.0) * 1.2
         let bob = 0.6
         // When inactive the animator rests at the initial (upright) pose, without changing view identity.
-        content.keyframeAnimator(initialValue: Pose(), repeating: active) { view, pose in
+        content.keyframeAnimator(initialValue: Pose(), repeating: active && !reduced) { view, pose in
             view
                 .rotationEffect(.degrees(pose.angle))
                 .offset(y: pose.lift)
@@ -329,10 +404,14 @@ private struct Wiggle: ViewModifier {
 struct DragGhost: View {
     let store: LaunchpadStore
     let drag: DragState
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
         let pointer = store.pointer
-        let center = CGPoint(x: pointer.location.x + drag.grabOffset.width, y: pointer.location.y + drag.grabOffset.height)
+        let raw = CGPoint(x: pointer.location.x + drag.grabOffset.width, y: pointer.location.y + drag.grabOffset.height)
+        let target = pointer.magnet ?? raw
+        let center = reduced ? raw : CGPoint(x: raw.x + (target.x - raw.x) * 0.72,
+                                             y: raw.y + (target.y - raw.y) * 0.72)
         Group {
             if drag.id.hasPrefix("folder:"), let folder = store.entries.lazy.compactMap(\.folder).first(where: { "folder:" + $0.id.uuidString == drag.id }) {
                 FolderIcon(store: store, folder: folder, size: drag.iconSize)
@@ -343,7 +422,8 @@ struct DragGhost: View {
                     .frame(width: drag.iconSize, height: drag.iconSize)
             }
         }
-        .scaleEffect(pointer.settling ? 1 : 1.1)
+        .scaleEffect(reduced ? 1 : (pointer.settling ? (pointer.absorbing ? 0.28 : 1) : (pointer.magnet == nil ? 1.075 : 0.76)))
+        .opacity(pointer.settling && pointer.absorbing ? 0 : 1)
         .position(center)
         .allowsHitTesting(false)
     }

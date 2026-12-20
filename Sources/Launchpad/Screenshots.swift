@@ -20,7 +20,6 @@ enum Screenshots {
         let grid = GridLayout.fittingGrid(size: size, insets: store.screenInsets)
         store.setGrid(columns: grid.columns, rows: grid.rows)
         store.showLayout(showcase(store, slots: grid.columns * grid.rows))
-        store.isShown = true
 
         capture(store, size: size, background: background, to: folder.appendingPathComponent("grid.jpg"))
 
@@ -39,7 +38,17 @@ enum Screenshots {
         fresh.screenInsets = EdgeInsets()
         fresh.setGrid(columns: grid.columns, rows: grid.rows)
         fresh.showLayout(byName(Array(fresh.apps.values)).map { .app($0.id) })
-        fresh.isShown = true
+        // Exercise a full page and a partial last page without changing the saved layout.
+        let sample = byName(Array(fresh.apps.values)).prefix(27).map(\.id)
+        if sample.count > 18 {
+            let example = Folder(id: UUID(), name: L("Utilities"), apps: sample)
+            let original = fresh.entries
+            fresh.showLayout([.folder(example)] + Array(original.dropFirst(sample.count)))
+            fresh.openFolderID = example.id
+            capture(fresh, size: size, background: background, to: folder.appendingPathComponent("folder-pages.jpg"))
+            fresh.closeFolder()
+            fresh.showLayout(original)
+        }
         fresh.showingOrganizer = true
         capture(fresh, size: size, background: background, to: folder.appendingPathComponent("organize.jpg"))
     }

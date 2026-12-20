@@ -1,127 +1,180 @@
 import SwiftUI
 
-/// The L("Organize Apps") assistant: proposes category folders, lets you trim them, then applies.
+/// Only the preview changes until the user confirms.
 struct OrganizeOverlay: View {
     let store: LaunchpadStore
     @State private var keepExisting = true
     @State private var plan: [Folder] = []
-    @State private var excluded: Set<UUID> = []
+    @State private var selected: Set<String> = []
+    @State private var loadedScope: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var chosen: [Folder] {
+        plan.compactMap { proposal in
+            var folder = proposal
+            folder.apps.removeAll { !selected.contains($0) }
+            folder.name = folder.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return folder.apps.isEmpty ? nil : folder
+        }
+    }
 
     var body: some View {
+        let ready = loadedScope == keepExisting
+        let folders = chosen
+        let invalid = folders.contains { $0.apps.count < 2 || $0.name.isEmpty }
+        let allSelected = selected.count == plan.reduce(0) { $0 + $1.apps.count }
         ZStack {
             Color.black.opacity(0.2)
                 .contentShape(Rectangle())
                 .onTapGesture { close() }
 
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) {
-                    Image(systemName: "wand.and.sparkles")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(.white)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("Organize Apps"))
-                            .font(.system(size: 22, weight: .semibold))
-                        Text(L("Group your apps into folders by what they do. You can undo this afterwards."))
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 14) {
+                Text(L("Organize Apps"))
+                    .font(.title.bold())
+                HStack {
+                    Toggle(L("Keep my existing folders"), isOn: $keepExisting)
+                        .toggleStyle(.switch)
+                    Spacer()
+                    if ready && !plan.isEmpty {
+                        Button(L(allSelected ? "Deselect All" : "Select All")) {
+                            selected = allSelected ? [] : Set(plan.flatMap(\.apps))
+                        }
+                        .buttonStyle(.link)
                     }
                 }
-
-                Toggle(L("Keep my existing folders"), isOn: $keepExisting)
-                    .toggleStyle(.switch)
-                    .onChange(of: keepExisting) { _, _ in rebuild() }
-
-                if plan.isEmpty {
-                    Text(L("Everything is already organized."))
+                if !keepExisting {
+                    Label(L("Organizing will replace existing folders. Unselected apps will stay on the grid."), systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !ready {
+                    ProgressView(L("Grouping apps…"))
+                        .frame(maxWidth: .infinity, minHeight: 120)
+                } else if plan.isEmpty {
+                    Text(L("No groups of two or more apps found."))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 120)
                 } else {
                     ScrollView {
-                        VStack(spacing: 8) {
+                        LazyVStack(spacing: 6) {
                             ForEach($plan, id: \.id) { $folder in
-                                PlanRow(store: store, folder: $folder, included: Binding(
-                                    get: { !excluded.contains(folder.id) },
-                                    set: { if $0 { excluded.remove(folder.id) } else { excluded.insert(folder.id) } }
-                                ))
+                                PlanRow(store: store, folder: $folder, selected: $selected)
                             }
                         }
                     }
-                    .scrollIndicators(.never)
                     .frame(maxHeight: 420)
                 }
 
                 HStack {
-                    let count = plan.filter { !excluded.contains($0.id) }.count
-                    Text(count == 1 ? "1 folder" : "\(count) folders")
-                        .foregroundStyle(.secondary)
+                    if ready && !folders.isEmpty {
+                        Text(invalid ? L("Name each folder and select at least two apps.") :
+                            LF("%@ apps selected · Undo available", String(selected.count)))
+                            .foregroundStyle(invalid ? Color.orange : Color.secondary)
+                            .font(.callout)
+                    }
                     Spacer()
                     Button(L("Cancel")) { close() }
                         .keyboardShortcut(.cancelAction)
-                    Button(L("Organize")) { apply() }
-                        .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.glassProminent)
-                        .disabled(count == 0)
+                    Button(L("Organize")) {
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.35)) {
+                            store.query = ""
+                            store.applyOrganization(folders, keepExistingFolders: keepExisting)
+                            store.showingOrganizer = false
+                        }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.glassProminent)
+                    .disabled(!ready || folders.isEmpty || invalid)
                 }
             }
-            .padding(28)
+            .padding(24)
             .frame(maxWidth: 600)
-            .padding(.horizontal, 24)
             .launchpadGlass(.regular, in: .rect(cornerRadius: 32))
+            .padding(24)
             .environment(\.colorScheme, .dark)
         }
-        .onAppear(perform: rebuild)
+        .task(id: keepExisting) { await rebuild(keeping: keepExisting) }
     }
 
-    private func rebuild() {
-        let candidates = keepExisting ? store.looseApps : Array(store.apps.values)
-        plan = Organizer.plan(for: candidates)
-        excluded = []
-    }
-
-    private func apply() {
-        let chosen = plan.filter { !excluded.contains($0.id) }
-        withAnimation(.spring(duration: 0.45, bounce: 0.12)) {
-            store.applyOrganization(chosen, keepExistingFolders: keepExisting)
-            store.showingOrganizer = false
-        }
+    private func rebuild(keeping: Bool) async {
+        let candidates = keeping ? store.looseApps : Array(store.apps.values)
+        let worker = Task.detached(priority: .userInitiated) { Organizer.plan(for: candidates) }
+        let proposals = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, keeping == keepExisting else { return }
+        plan = proposals.map { Folder(id: $0.id, name: L($0.name), apps: $0.apps) }
+        selected = Set(plan.flatMap(\.apps))
+        loadedScope = keeping
     }
 
     private func close() {
-        withAnimation(.spring(duration: 0.3)) { store.showingOrganizer = false }
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.3)) { store.showingOrganizer = false }
     }
 }
 
 private struct PlanRow: View {
     let store: LaunchpadStore
     @Binding var folder: Folder
-    @Binding var included: Bool
+    @Binding var selected: Set<String>
+    @State private var expanded = false
 
     var body: some View {
-        HStack(spacing: 12) {
-            Toggle("", isOn: $included)
+        let count = folder.apps.filter { selected.contains($0) }.count
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Toggle(folder.name, isOn: Binding(
+                    get: { count > 0 },
+                    set: { if $0 { selected.formUnion(folder.apps) } else { selected.subtract(folder.apps) } }
+                ))
                 .toggleStyle(.checkbox)
                 .labelsHidden()
-            TextField(L("Folder name"), text: $folder.name)
-                .textFieldStyle(.plain)
-                .font(.system(size: 14, weight: .semibold))
-                .frame(width: 120)
-            HStack(spacing: -6) {
-                ForEach(folder.apps.prefix(10), id: \.self) { path in
-                    Image(nsImage: IconCache.shared.icon(for: path))
-                        .resizable()
-                        .frame(width: 28, height: 28)
-                        .help(store.apps[path]?.name ?? "")
+                TextField(L("Folder name"), text: $folder.name)
+                    .textFieldStyle(.plain)
+                    .font(.headline)
+                    .frame(minWidth: 100, maxWidth: 150)
+                Button { expanded.toggle() } label: {
+                    HStack {
+                        HStack(spacing: -5) {
+                            ForEach(folder.apps.prefix(6), id: \.self) { path in
+                                Image(nsImage: IconCache.shared.icon(for: path))
+                                    .resizable()
+                                    .frame(width: 26, height: 26)
+                                    .opacity(selected.contains(path) ? 1 : 0.35)
+                                    .help(store.apps[path]?.name ?? "")
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Text("\(count)/\(folder.apps.count)").monospacedDigit()
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    }
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(LF(expanded ? "Collapse %@" : "Show apps in %@", folder.name))
+            }
+            if expanded {
+                Divider()
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 205), alignment: .leading)], spacing: 10) {
+                    ForEach(folder.apps, id: \.self) { path in
+                        let name = store.apps[path]?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                        Toggle(isOn: Binding(
+                            get: { selected.contains(path) },
+                            set: { if $0 { selected.insert(path) } else { selected.remove(path) } }
+                        )) {
+                            Text(name).lineLimit(1).truncationMode(.middle)
+                        }
+                        .toggleStyle(.checkbox)
+                        .help(name)
+                    }
                 }
             }
-            Spacer(minLength: 0)
-            Text("\(folder.apps.count)")
-                .font(.system(size: 13, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.white.opacity(included ? 0.08 : 0.02), in: .rect(cornerRadius: 12))
-        .opacity(included ? 1 : 0.5)
+        .padding(.vertical, 9)
+        .background(.white.opacity(count > 0 ? 0.08 : 0.03), in: .rect(cornerRadius: 12))
     }
 }
 
@@ -196,6 +249,7 @@ struct UndoToast: View {
         .environment(\.colorScheme, .dark)
         .task {
             try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled else { return }
             withAnimation { store.clearUndo() }
         }
     }

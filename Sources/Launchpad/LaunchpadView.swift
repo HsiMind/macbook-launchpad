@@ -369,9 +369,7 @@ struct EntryCell: View {
             .overlay { if isDragged && store.folderTargetID == nil { LandingSlot(iconSize: layout.iconSize) } }
             .contentShape(Rectangle())
             .onTapGesture { if !store.isEditing { open() } }
-            .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                withAnimation(.spring(duration: 0.3)) { store.isEditing = true }
-            })
+            .modifier(IconHold(store: store))
             .arrangeGesture(store, id: entry.id, source: .grid, iconSize: layout.iconSize)
             .reportsFrame(LaunchpadStore.frameKey(entry.id, inFolder: false), to: store)
             .contextMenu { menu }
@@ -439,6 +437,24 @@ struct AppMenu: View {
 
 extension EnvironmentValues {
     @Entry var launchingAppID: String? = nil
+    @Entry var iconPressed = false
+}
+
+/// The cell owns both click and hold. A second recognizer on the image can
+/// swallow clicks before they reach the containing cell on macOS.
+struct IconHold: ViewModifier {
+    let store: LaunchpadStore
+    @GestureState private var pressing = false
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.iconPressed, pressing)
+            .simultaneousGesture(LongPressGesture(minimumDuration: 0.5, maximumDistance: 4)
+                .updating($pressing) { down, state, _ in state = down }
+                .onEnded { _ in
+                    withAnimation(.spring(duration: 0.3)) { store.isEditing = true }
+                })
+    }
 }
 
 /// Only transform the artwork. Label layout, drop geometry and hit regions stay fixed.
@@ -448,7 +464,7 @@ private struct IconFeedback: ViewModifier {
     @Environment(\.launchingAppID) private var launchingAppID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
-    @GestureState private var pressing = false
+    @Environment(\.iconPressed) private var pressing
 
     private enum Phase {
         case idle, hover, press, launch
@@ -487,12 +503,7 @@ private struct IconFeedback: ViewModifier {
             .animation(enabled ? .easeOut(duration: state == .press ? 0.055 : 0.12) : nil, value: state)
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
-            // Observe the initial hold without taking ownership of taps, scrolling or arrangement.
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.5, maximumDistance: 4)
-                    .updating($pressing) { down, state, _ in state = down },
-                isEnabled: enabled
-            )
+
     }
 }
 
@@ -731,9 +742,7 @@ struct FolderOverlay: View {
                             .overlay { if store.drag?.id == path { LandingSlot(iconSize: size) } }
                             .contentShape(Rectangle())
                             .onTapGesture { if !store.isEditing { store.launch(app) } }
-                            .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                                withAnimation(.spring(duration: 0.3)) { store.isEditing = true }
-                            })
+                            .modifier(IconHold(store: store))
                             .arrangeGesture(store, id: path, source: .folder(folder.id), iconSize: size)
                             .reportsFrame(LaunchpadStore.frameKey(path, inFolder: true), to: store)
                             .contextMenu { AppMenu(store: store, app: app, folderID: folder.id) }

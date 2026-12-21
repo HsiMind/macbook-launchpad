@@ -25,6 +25,7 @@ private struct InteractiveGrid: View {
 
 final class LauncherPanel: NSPanel {
     weak var searchField: NSTextField?
+    weak var dragStore: LaunchpadStore?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
@@ -69,6 +70,7 @@ final class LauncherController {
             .background { LauncherBackdrop(wallpaper: wallpaper) })
         host.sizingOptions = []
         host.safeAreaRegions = []
+        panel.dragStore = store
         panel.contentView = host
         if let screen = NSScreen.main { wallpaper.refresh(for: screen) }
 

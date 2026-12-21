@@ -268,7 +268,8 @@ extension LaunchpadStore {
         guard mouseFollower == nil else { return }
         mouseFollower = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, self.drag != nil, let content = event.window?.contentView else { return }
+                guard let self, self.drag != nil, let window = event.window as? LauncherPanel,
+                      window.dragStore === self, let content = window.contentView else { return }
                 // The launchpad space is the full-screen content view with a top-left origin.
                 let p = content.convert(event.locationInWindow, from: nil)
                 let point = CGPoint(x: p.x, y: content.isFlipped ? p.y : content.bounds.height - p.y)

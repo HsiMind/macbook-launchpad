@@ -23,10 +23,10 @@ enum Organizer {
                           "fantastical", "linear", "clickup", "asana", "trello", "jira", "monday", "microsoft word", "excel",
                           "powerpoint", "onenote", "journal", "freeform", "pages", "numbers", "keynote", "google docs", "google sheets", "google slides",
                           "google drive", "dropbox", "onedrive", "box", "1password", "bitwarden", "raycast", "alfred", "contacts"]),
-        ("Media", ["网易云音乐", "音乐", "播客", "照片", "图书", "哔哩哔哩", "music", "spotify", "tv", "podcasts", "vlc", "iina", "infuse", "plex", "netflix", "youtube", "photos",
+        ("Media", ["抖音", "douyin", "tiktok", "网易云音乐", "音乐", "播客", "照片", "图书", "哔哩哔哩", "music", "spotify", "tv", "podcasts", "vlc", "iina", "infuse", "plex", "netflix", "youtube", "photos",
                    "image capture", "photo booth", "quicktime", "books", "kindle", "audible", "news", "stocks", "dvd player",
                    "stremio", "image playground"]),
-        ("Browsers", ["safari浏览器", "夸克", "safari", "chrome", "firefox", "brave", "arc", "microsoft edge", "opera", "vivaldi", "orion", "zen browser", "dia"]),
+        ("Browsers", ["quark", "safari浏览器", "夸克", "safari", "chrome", "firefox", "brave", "arc", "microsoft edge", "opera", "vivaldi", "orion", "zen browser", "dia"]),
         ("Games", ["steam", "epic games", "battle.net", "chess", "minecraft", "game center", "games", "x-plane", "whisky"]),
         ("Utilities", ["活动监视器", "磁盘工具", "系统设置", "计算器", "预览", "快捷指令", "密码", "字体册", "时钟", "utility", "utilities", "activity monitor", "disk", "system information", "migration", "keychain",
                        "bluetooth", "airport", "audio midi", "colorsync", "boot camp", "automator", "shortcuts", "screenshot",
@@ -53,26 +53,44 @@ enum Organizer {
         "shopping": "Lifestyle",
     ]
 
+    private static let knownBundles = [
+        "com.tencent.xinwechat": "Social", "com.tencent.qq": "Social",
+        "com.apple.mobilephone": "Social", "com.apple.iphonemirroring": "Utilities",
+        "com.apple.quicktimeplayerx": "Media", "com.apple.preview": "Utilities",
+        "com.apple.safari": "Browsers", "com.google.chrome": "Browsers",
+        "com.apple.dt.xcode": "Developer", "com.openai.chat": "AI"
+    ]
+
+    // Index complete words once. Keep rule order for ambiguous names.
+    private static let keywordIndex: [String: Int] = {
+        var index: [String: Int] = [:]
+        for (rank, rule) in rules.enumerated() {
+            for word in rule.keywords where index[word] == nil { index[word] = rank }
+        }
+        return index
+    }()
+    private static let phrases = rules.enumerated().flatMap { rank, rule in
+        rule.keywords.filter { $0.contains(" ") || $0.contains(".") || $0.contains("-") }
+            .map { (rank, $0) }
+    }
+
     static func folderName(for app: AppInfo) -> String {
         // Match both "QuickTime" as written and camel-split ("ClaudeCodeMonitor" → "claude code monitor").
         let plain = words(app.name, splitCamelCase: false), split = words(app.name, splitCamelCase: true)
         let names = [plain.joined(separator: " "), split.joined(separator: " ")]
-        let nameWords = Set(plain + split)
-        // The app's name is the strongest signal; its bundle ID is a fallback (web apps share their browser's ID).
-        for rule in rules where rule.keywords.contains(where: { keyword in
-            keyword.contains(" ") || keyword.contains(".") || keyword.contains("-")
-                ? names.contains { $0.contains(keyword) } : nameWords.contains(keyword)
-        }) {
-            return rule.folder
-        }
         let bundle = app.bundleID?.lowercased() ?? ""
+        if let known = knownBundles[bundle] { return known }
+        var best = (plain + split).compactMap { keywordIndex[$0] }.min() ?? rules.count
+        for (rank, phrase) in phrases {
+            if rank >= best { break }
+            if names.contains(where: { $0.contains(phrase) }) { best = rank; break }
+        }
+        if best < rules.count { return rules[best].folder }
         if bundle.contains(".app.") && (bundle.hasPrefix("com.google.chrome.") || bundle.hasPrefix("com.microsoft.edgemac.")) {
             return other // Installed web apps inherit the host browser's identifier.
         }
         let bundleParts = Set(bundle.split(separator: ".").dropFirst().map(String.init))
-        for rule in rules where rule.keywords.contains(where: bundleParts.contains) {
-            return rule.folder
-        }
+        if let rank = bundleParts.compactMap({ keywordIndex[$0] }).min() { return rules[rank].folder }
         if let info = Bundle(url: app.url)?.infoDictionary,
            let category = info["LSApplicationCategoryType"] as? String {
             let key = category.replacingOccurrences(of: "public.app-category.", with: "")
@@ -114,7 +132,10 @@ enum Organizer {
             let paths = proposal.apps.filter { available.remove($0) != nil }
             guard !paths.isEmpty else { continue }
             let index = folders.firstIndex { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame } ?? folders.count
-            if index == folders.count { folders.append(Folder(id: proposal.id, name: name, apps: [])) }
+            if index == folders.count {
+                let id = folders.contains { $0.id == proposal.id } ? UUID() : proposal.id
+                folders.append(Folder(id: id, name: name, apps: []))
+            }
             folders[index].apps += paths
             for path in paths { owner[path] = folders[index].id }
         }

@@ -37,7 +37,10 @@ struct LaunchpadView: View {
                     .contextMenu {
                         Button(L("New Folder")) { withAnimation(.spring(duration: 0.35)) { store.createFolder() } }
                         Button(L("Add Application…")) { store.chooseApps?() }
-                        Button(L("Organize Apps…")) { withAnimation(.spring(duration: 0.35)) { store.showingOrganizer = true } }
+                        Button(L("Preview and Customize…")) {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { store.showingOrganizer = true }
+                        }
+                        .disabled(store.isOrganizing)
                         Divider()
                         Button(L("Settings…")) { store.openSettings?() }
                     }
@@ -92,11 +95,11 @@ struct LaunchpadView: View {
 
                 if store.showingOrganizer {
                     OrganizeOverlay(store: store)
-                        .transition(.scale(scale: 0.9).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.975).combined(with: .opacity))
                         .zIndex(3)
                 }
 
-                if store.undoEntries != nil && !store.showingOrganizer {
+                if store.undoEntries != nil && !store.showingOrganizer && store.openFolderID == nil {
                     UndoToast(store: store)
                         .frame(maxHeight: .infinity, alignment: .bottom)
                         .padding(.bottom, layout.bottomInset + 8)
@@ -108,9 +111,7 @@ struct LaunchpadView: View {
                     CircleButton(symbol: "folder.badge.plus", help: L("New Folder")) {
                         withAnimation(.spring(duration: 0.35)) { store.createFolder() }
                     }
-                    CircleButton(symbol: "wand.and.sparkles", help: L("Organize Apps")) {
-                        withAnimation(.spring(duration: 0.35)) { store.showingOrganizer = true }
-                    }
+                    OrganizeControls(store: store)
                     CircleButton(symbol: "gearshape.fill", help: L("Settings")) { store.openSettings?() }
                 }
                 // Top-right, centered on the search bar's row (field is 34pt tall at the bottom of a 44pt band).
@@ -145,7 +146,7 @@ struct LaunchpadView: View {
                 withAnimation(.snappy(duration: 0.2)) { dropTargeted = targeted }
             }
             .animation(reduceMotion ? .easeOut(duration: 0.14) :
-                        .spring(duration: store.openFolderID == nil ? 0.25 : 0.34, bounce: 0.025),
+                        .spring(duration: store.openFolderID == nil ? 0.21 : 0.255, bounce: 0.025),
                        value: store.openFolderID)
             .onAppear { store.viewportWidth = geo.size.width }
             .onChange(of: geo.size.width) { _, width in store.viewportWidth = width }
@@ -300,23 +301,37 @@ struct PagedGrid: View {
 
     var body: some View {
         PageStrip(store: store, layout: layout, width: width)
-            .offset(x: -CGFloat(store.currentPage) * width + store.swipeOffset)
+            .modifier(SwipeTranslation(store: store))
             .frame(width: width, alignment: .leading)
             .padding(.top, 30)
     }
 }
 
-/// All pages side by side. Split out from PagedGrid so swipe offsets don't re-render the icons.
+/// Keep high-frequency trackpad updates local to the transform.
+private struct SwipeTranslation: ViewModifier {
+    let store: LaunchpadStore
+
+    func body(content: Content) -> some View {
+        content.offset(x: store.swipeOffset)
+    }
+}
+
+/// Keep one neighbor on each side ready for a swipe. Only the wrapper tracks the pointer.
 private struct PageStrip: View {
     let store: LaunchpadStore
     let layout: GridLayout
     let width: CGFloat
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(0..<store.pageCount, id: \.self) { page in
+        let current = min(store.currentPage, store.pageCount - 1)
+        ZStack {
+            ForEach(max(0, current - 1)...min(store.pageCount - 1, current + 1), id: \.self) { page in
                 PageView(store: store, page: page, entries: Array(store.page(page)), layout: layout)
                     .frame(width: width)
+                    .allowsHitTesting(page == current)
+                    .accessibilityHidden(page != current)
+                    .offset(x: CGFloat(page - current) * width)
+                    .transition(.identity)
             }
         }
     }
@@ -331,6 +346,15 @@ struct PageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        // A page-wide glass container can sample the foreground miniatures.
+        // Keep each glass surface in FolderGlass, behind its own icons.
+        cells
+            .frame(width: layout.gridSize.width, height: layout.gridSize.height)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { store.pageGridFrames[page] = $0 }
+            .frame(maxHeight: .infinity, alignment: .center)
+    }
+
+    private var cells: some View {
         // Identity follows each app across rows. Empty slots still occupy the full grid
         // in the drag engine, but don't require any views or hit-test regions.
         ZStack(alignment: .topLeading) {
@@ -343,10 +367,6 @@ struct PageView: View {
                     .transition(.opacity)
             }
         }
-        .frame(width: layout.gridSize.width, height: layout.gridSize.height)
-        // The exact slot grid, so drags can snap to slots (including empty ones).
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { store.pageGridFrames[page] = $0 }
-        .frame(maxHeight: .infinity, alignment: .center)
     }
 }
 
@@ -371,7 +391,6 @@ struct EntryCell: View {
             .onTapGesture { if !store.isEditing { open() } }
             .modifier(IconHold(store: store))
             .arrangeGesture(store, id: entry.id, source: .grid, iconSize: layout.iconSize)
-            .reportsFrame(LaunchpadStore.frameKey(entry.id, inFolder: false), to: store)
             .contextMenu { menu }
     }
 
@@ -394,7 +413,7 @@ struct EntryCell: View {
         case .app(let path):
             if let app = store.apps[path] { store.launch(app) }
         case .folder(let folder):
-            withAnimation(.spring(duration: 0.4, bounce: 0.12)) { store.openFolderID = folder.id }
+            store.openFolderID = folder.id
         }
     }
 
@@ -669,6 +688,11 @@ struct FolderCell: View {
             }
             .scaleEffect(highlighted && !reduceMotion ? 1.105 : 1)
             .modifier(IconFeedback(enabled: !highlighted && !isOpen && !store.isEditing && store.drag == nil))
+            .onHover { inside in
+                guard inside, !isOpen, store.drag == nil else { return }
+                // Nine thumbnails are already visible. Warm only the rest of the first page.
+                for path in folder.apps.dropFirst(9).prefix(9) { _ = IconCache.shared.icon(for: path) }
+            }
             .frame(width: iconSize, height: iconSize)
             Text(folder.name)
                 .font(.system(size: GridLayout.fontSize, weight: .regular))
@@ -744,7 +768,6 @@ struct FolderOverlay: View {
                             .onTapGesture { if !store.isEditing { store.launch(app) } }
                             .modifier(IconHold(store: store))
                             .arrangeGesture(store, id: path, source: .folder(folder.id), iconSize: size)
-                            .reportsFrame(LaunchpadStore.frameKey(path, inFolder: true), to: store)
                             .contextMenu { AppMenu(store: store, app: app, folderID: folder.id) }
                     }
                 }

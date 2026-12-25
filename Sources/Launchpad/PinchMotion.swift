@@ -50,6 +50,8 @@ struct PinchMotion {
             if count == 0 { waitingForLift = false }
             return []
         }
+        // Ordinary scrolling and pointer movement arrive here on every touch frame.
+        guard start != nil else { return [] }
         return finish(commit: count < fingers && progress >= 0.5, lifted: count == 0)
     }
 

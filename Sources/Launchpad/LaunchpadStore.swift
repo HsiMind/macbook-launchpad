@@ -29,7 +29,7 @@ final class LaunchpadStore {
             if let id = openFolderID {
                 folderPager = FolderPager()
                 cancelPaging?()
-                folderSourceFrame = cellFrames[Self.frameKey("folder:" + id.uuidString, inFolder: false)]
+                folderSourceFrame = cellFrame("folder:" + id.uuidString, inFolder: false)
             }
         }
     }
@@ -57,7 +57,6 @@ final class LaunchpadStore {
 
     // Geometry the drag engine hit-tests against. Not observed: views never read these.
     @ObservationIgnored let pointer = DragPointer()
-    @ObservationIgnored var cellFrames: [String: CGRect] = [:]
     /// Each page's icon grid (columns x rows of slots), for snapping drags to slots.
     @ObservationIgnored var pageGridFrames: [Int: CGRect] = [:]
     @ObservationIgnored var folderGeometry = FolderDragGeometry()
@@ -126,12 +125,15 @@ final class LaunchpadStore {
 
     init(persistsLayout: Bool = true) {
         self.persistsLayout = persistsLayout
+        if persistsLayout {
+            memory = OrganizationMemory.load()
+            autoCategorize = UserDefaults.standard.object(forKey: "autoCategorize") as? Bool ?? true
+        }
         if let data = try? Data(contentsOf: layoutURL),
            let saved = try? JSONDecoder().decode([LayoutEntry].self, from: data) {
             entries = saved
         }
         reload()
-        if persistsLayout { IconCache.shared.prewarm(apps.keys.sorted()) }
     }
 
     /// Rescans the disk and reconciles the saved layout: drops uninstalled apps, appends new ones.
@@ -140,23 +142,26 @@ final class LaunchpadStore {
     }
 
     @ObservationIgnored private var refreshGeneration = 0
+    @ObservationIgnored private var pendingScan: Task<Void, Never>?
 
     /// Rescans off the main thread so opening the launcher never waits on the disk; the saved layout shows
     /// immediately and any newly installed or removed apps appear a moment later.
     func refreshInBackground() {
-        refreshGeneration += 1
+        // A burst of toggles shares one scan. Let the opening animation finish first.
+        guard pendingScan == nil else { return }
         let generation = refreshGeneration
-        let added = addedApps, hidden = hiddenApps
-        DispatchQueue.global(qos: .userInitiated).async {
-            let scanned = Self.installedApps(added: added, hidden: hidden)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    // A newer refresh or a synchronous reload supersedes this one; never reshuffle mid-drag.
-                    guard generation == self.refreshGeneration, self.drag == nil else { return }
-                    self.apply(scanned)
-                    IconCache.shared.prewarm(scanned.map(\.id))
-                }
-            }
+        let added = addedApps, hidden = hiddenApps, known = apps
+        pendingScan = Task { [weak self] in
+            defer { self?.pendingScan = nil }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard self?.refreshGeneration == generation else { return }
+            let changes = await Task.detached(priority: .utility) { () -> [AppInfo]? in
+                let scanned = Self.installedApps(added: added, hidden: hidden)
+                guard scanned.count != known.count || scanned.contains(where: { known[$0.id] != $0 }) else { return nil }
+                return scanned
+            }.value
+            guard let self, let changes, generation == self.refreshGeneration, self.drag == nil else { return }
+            self.apply(changes)
         }
     }
 
@@ -176,6 +181,7 @@ final class LaunchpadStore {
         openFolderID = nil
         currentPage = 0
         undoEntries = nil
+        localizeCategories()
         didImportLegacyLayout = true
         UserDefaults.standard.set(true, forKey: "didImportLegacyLayout")
     }
@@ -185,10 +191,23 @@ final class LaunchpadStore {
         let updated = Dictionary(scanned.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         if updated != apps {
             apps = updated
+            if persistsLayout { IconCache.shared.retainInstalled(Set(updated.keys)) }
             prepareSearchIndex(updated)
         }
 
-        let reconciled = LaunchLayout.reconcile(entries, with: scanned)
+        let previous = Set(entries.flatMap { $0.folder?.apps ?? [$0.id] })
+        var reconciled = LaunchLayout.reconcile(entries, with: scanned)
+        if persistsLayout {
+            let language = Preferences.shared.language
+            reconciled = memory.localized(reconciled, language: language)
+            if autoCategorize && !previous.isEmpty {
+                let added = Set(updated.keys).subtracting(previous)
+                if !added.isEmpty {
+                    reconciled = memory.organize(reconciled, apps: updated, language: language, only: added)
+                    memory.register(reconciled)
+                }
+            }
+        }
         if reconciled != entries {
             entries = reconciled
             save()
@@ -206,6 +225,7 @@ final class LaunchpadStore {
     func save() {
         guard dragOrigin == nil, persistsLayout, let data = try? JSONEncoder().encode(entries) else { return }
         try? data.write(to: layoutURL, options: .atomic)
+        memory.save()
     }
 
     /// Puts apps from anywhere on disk (dropped from Finder, opened with Launchpad, or picked in a panel) on the
@@ -328,6 +348,7 @@ final class LaunchpadStore {
     func merge(_ id: String, into targetID: String) {
         guard id != targetID, let fromIndex = index(of: id), case .app(let path) = entries[fromIndex],
               let targetIndex = index(of: targetID) else { return }
+        let before = entries
         switch entries[targetIndex] {
         case .app(let targetPath):
             let name = suggestedFolderName(for: [targetPath, path])
@@ -337,11 +358,13 @@ final class LaunchpadStore {
             entries[targetIndex] = .folder(folder)
         }
         entries.remove(at: fromIndex)
+        if dragOrigin == nil { rememberManual(before) }
         save()
     }
 
     func updateFolder(_ id: UUID, _ change: (inout Folder) -> Void) {
         guard let i = entries.firstIndex(where: { $0.folder?.id == id }), var folder = entries[i].folder else { return }
+        let before = entries
         change(&folder)
         if folder.apps.isEmpty && openFolderID != id {
             entries.remove(at: i) // an empty folder disappears once it's closed
@@ -349,6 +372,7 @@ final class LaunchpadStore {
             guard entries[i].folder != folder else { return }
             entries[i] = .folder(folder)
         }
+        if dragOrigin == nil { rememberManual(before) }
         save()
     }
 
@@ -362,8 +386,14 @@ final class LaunchpadStore {
     /// Pulls an app out of a folder and places it right after the folder.
     func removeFromFolder(_ folderID: UUID, app: String) {
         guard let i = entries.firstIndex(where: { $0.folder?.id == folderID }) else { return }
+        guard var folder = entries[i].folder, folder.apps.contains(app) else { return }
+        let original = entries
+        folder.apps.removeAll { $0 == app }
+        entries[i] = .folder(folder)
         entries.insert(.app(app), at: i + 1)
-        updateFolder(folderID) { $0.apps.removeAll { $0 == app } }
+        if folder.apps.isEmpty && openFolderID != folderID { entries.remove(at: i) }
+        if dragOrigin == nil { rememberManual(original) }
+        save()
     }
 
     func closeFolder() {
@@ -375,6 +405,7 @@ final class LaunchpadStore {
 
     /// Creates a folder (optionally around an app, taking its slot) and opens it for naming.
     func createFolder(with app: String? = nil) {
+        let before = entries
         let folder = Folder(id: UUID(), name: L("New Folder"), apps: app.map { [$0] } ?? [])
         if let app, let i = index(of: app) {
             entries[i] = .folder(folder)
@@ -384,17 +415,27 @@ final class LaunchpadStore {
             if end >= (currentPage + 1) * perPage { goToPage(currentPage + 1) }
         }
         openFolderID = folder.id
+        rememberManual(before)
         save()
     }
 
     /// Moves an app into a folder, from the grid or from another folder.
     func addToFolder(_ folderID: UUID, app: String) {
-        if let i = index(of: app) {
-            entries.remove(at: i)
-        } else if let other = folderContaining(app), other.id != folderID {
-            updateFolder(other.id) { $0.apps.removeAll { $0 == app } }
+        guard let i = entries.firstIndex(where: { $0.folder?.id == folderID }),
+              var destination = entries[i].folder, !destination.apps.contains(app) else { return }
+        let before = entries
+        destination.apps.append(app)
+        entries[i] = .folder(destination)
+        if let source = index(of: app) {
+            entries.remove(at: source)
+        } else if let source = entries.firstIndex(where: { $0.folder?.id != folderID && $0.folder?.apps.contains(app) == true }),
+                  var folder = entries[source].folder {
+            folder.apps.removeAll { $0 == app }
+            if folder.apps.isEmpty { entries.remove(at: source) }
+            else { entries[source] = .folder(folder) }
         }
-        updateFolder(folderID) { if !$0.apps.contains(app) { $0.apps.append(app) } }
+        rememberManual(before)
+        save()
     }
 
     /// Apps sitting directly on the grid, i.e. not inside any folder.
@@ -407,12 +448,67 @@ final class LaunchpadStore {
 
     // MARK: Organize assistant
 
+    @ObservationIgnored private var memory = OrganizationMemory()
+    @ObservationIgnored private var undoMemory: OrganizationMemory?
+    private(set) var isOrganizing = false
+    var autoCategorize = true {
+        didSet { if persistsLayout { UserDefaults.standard.set(autoCategorize, forKey: "autoCategorize") } }
+    }
+
+    func rememberManual(_ before: [LayoutEntry]) {
+        if before != entries { clearUndo() }
+        memory.recordManual(from: before, to: entries, apps: apps)
+    }
+
+    func localizeCategories() {
+        let translated = memory.localized(entries, language: Preferences.shared.language)
+        if translated != entries {
+            entries = translated
+            save()
+        }
+    }
+
+    func organizationPlan(keeping: Bool) async -> [Folder] {
+        let language = Preferences.shared.language
+        let worker = Task.detached(priority: .userInitiated) { [memory, entries, apps] in
+            if keeping { return memory.plan(entries, apps: apps, language: language) }
+            return Organizer.plan(for: Array(apps.values)).map {
+                Folder(id: $0.id, name: language.text($0.name), apps: $0.apps)
+            }
+        }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    }
+
+    func smartOrganize() async -> Bool {
+        guard !isOrganizing, drag == nil else { return false }
+        isOrganizing = true
+        defer { isOrganizing = false }
+        let original = entries
+        let language = Preferences.shared.language
+        let updated = await Task.detached(priority: .userInitiated) { [memory, apps] in
+            memory.organize(original, apps: apps, language: language)
+        }.value
+        guard !Task.isCancelled, original == entries, drag == nil, openFolderID == nil,
+              language == Preferences.shared.language, updated != original else { return false }
+        withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.22)) {
+            query = ""
+            commitOrganization(updated)
+        }
+        return true
+    }
+
     private(set) var undoEntries: [LayoutEntry]?
 
     func applyOrganization(_ plan: [Folder], keepExistingFolders: Bool) {
         let updated = Organizer.arranged(entries, plan: plan, keepExisting: keepExistingFolders)
         guard updated != entries else { return }
+        commitOrganization(updated)
+    }
+
+    private func commitOrganization(_ updated: [LayoutEntry]) {
         undoEntries = entries
+        undoMemory = memory
+        memory.register(updated)
         entries = updated
         currentPage = min(currentPage, pageCount - 1)
         save()
@@ -421,17 +517,20 @@ final class LaunchpadStore {
     func undoOrganization() {
         guard let previous = undoEntries else { return }
         entries = previous
-        undoEntries = nil
+        if let undoMemory { memory = undoMemory }
+        clearUndo()
         reload()
         save()
     }
 
-    func clearUndo() { undoEntries = nil }
+    func clearUndo() { undoEntries = nil; undoMemory = nil }
 
     func ungroup(_ folderID: UUID) {
         guard let i = entries.firstIndex(where: { $0.folder?.id == folderID }), let folder = entries[i].folder else { return }
+        let before = entries
         entries.replaceSubrange(i...i, with: folder.apps.map { .app($0) })
         if openFolderID == folderID { openFolderID = nil }
+        rememberManual(before)
         save()
     }
 

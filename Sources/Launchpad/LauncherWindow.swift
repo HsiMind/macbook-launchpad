@@ -6,20 +6,17 @@ import UniformTypeIdentifiers
 
 @MainActor @Observable
 private final class GridPresentation {
-    var amount: CGFloat = 0
+    @ObservationIgnored var amount: CGFloat = 0
     var launchingAppID: String?
 }
 
 private struct InteractiveGrid: View {
     let store: LaunchpadStore
     let pinch: GridPresentation
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         LaunchpadView(store: store)
             .environment(\.launchingAppID, pinch.launchingAppID)
-            .scaleEffect(PresentationMotion.scale(pinch.amount, reduceMotion: reduceMotion,
-                                                   launching: pinch.launchingAppID != nil))
     }
 }
 
@@ -35,6 +32,7 @@ final class LauncherPanel: NSPanel {
 final class LauncherController {
     let store: LaunchpadStore
     private let panel: LauncherPanel
+    private let gridContainer = NSView()
     private let pinch = GridPresentation()
     private var openingPinch: Bool?
     private var pinchStart: CGFloat = 0
@@ -66,12 +64,25 @@ final class LauncherController {
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
 
-        let host = NSHostingView(rootView: InteractiveGrid(store: store, pinch: pinch)
-            .background { LauncherBackdrop(wallpaper: wallpaper) })
+        // Keep the wallpaper stationary and transform the grid as a single
+        // layer tree without invalidating SwiftUI layout on every display tick.
+        let root = NSView()
+        root.wantsLayer = true
+        let background = NSHostingView(rootView: LauncherBackdrop(wallpaper: wallpaper))
+        let host = NSHostingView(rootView: InteractiveGrid(store: store, pinch: pinch))
+        background.sizingOptions = []
+        background.safeAreaRegions = []
         host.sizingOptions = []
         host.safeAreaRegions = []
+        for view: NSView in [background, gridContainer, host] {
+            view.wantsLayer = true
+            view.autoresizingMask = [.width, .height]
+        }
+        root.addSubview(background)
+        root.addSubview(gridContainer)
+        gridContainer.addSubview(host)
         panel.dragStore = store
-        panel.contentView = host
+        panel.contentView = root
         if let screen = NSScreen.main { wallpaper.refresh(for: screen) }
 
         store.cancelPaging = { [weak self] in self?.resetPaging() }
@@ -137,15 +148,16 @@ final class LauncherController {
 
     /// Sizes the window and the grid for a screen. Called on open and whenever displays change.
     private func fit(to screen: NSScreen) {
-        panel.setFrame(screen.frame, display: true)
+        if panel.frame != screen.frame { panel.setFrame(screen.frame, display: true) }
         // Keep the Dock and menu bar in their system-selected positions. Only the
         // backdrop extends under them. Derive fresh insets when changing screens.
         let frame = screen.frame, visible = screen.visibleFrame, safe = screen.safeAreaInsets
-        store.screenInsets = EdgeInsets(
+        let insets = EdgeInsets(
             top: max(safe.top, frame.maxY - visible.maxY),
             leading: max(safe.left, visible.minX - frame.minX),
             bottom: max(safe.bottom, visible.minY - frame.minY),
             trailing: max(safe.right, frame.maxX - visible.maxX))
+        if store.screenInsets != insets { store.screenInsets = insets }
         wallpaper.refresh(for: screen)
         let grid = GridLayout.fittingGrid(size: screen.frame.size, insets: store.screenInsets)
         store.setGrid(columns: grid.columns, rows: grid.rows)
@@ -228,6 +240,16 @@ final class LauncherController {
 
     private func present(_ amount: CGFloat) {
         pinch.amount = min(1, max(0, amount))
+        let scale = PresentationMotion.scale(pinch.amount,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            launching: pinch.launchingAppID != nil)
+        let bounds = gridContainer.bounds
+        let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+            tx: bounds.midX * (1 - scale), ty: bounds.midY * (1 - scale))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gridContainer.layer?.sublayerTransform = CATransform3DMakeAffineTransform(transform)
+        CATransaction.commit()
         panel.alphaValue = pinch.amount
     }
 
@@ -243,6 +265,11 @@ final class LauncherController {
         }
         activeMotion = (motion, CACurrentMediaTime())
         let link = screen.displayLink(target: self, selector: #selector(drawTransition(_:)))
+        // Request the current display’s full cadence only during the transition.
+        let peak = Float(screen.maximumFramesPerSecond)
+        if peak > 60 {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: peak, preferred: peak)
+        }
         displayLink = link
         link.add(to: .main, forMode: .common)
         // A disconnected or sleeping display may stop delivering frames mid-close.

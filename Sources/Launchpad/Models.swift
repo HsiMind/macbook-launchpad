@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 
 /// An installed application found on disk.
 struct AppInfo: Identifiable, Hashable {
@@ -53,11 +54,15 @@ enum AppScanner {
 
     /// The app bundle at `url`, wherever it lives on disk. Nil if it isn't an app.
     static func app(at url: URL) -> AppInfo? {
-        let path = url.resolvingSymlinksInPath().path
-        guard url.pathExtension == "app", FileManager.default.fileExists(atPath: path) else { return nil }
+        guard url.pathExtension == "app" else { return nil }
+        return app(at: url, path: url.resolvingSymlinksInPath().path, bundle: Bundle(url: url))
+    }
+
+    private static func app(at url: URL, path: String, bundle: Bundle?) -> AppInfo? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
         var name = FileManager.default.displayName(atPath: url.path)
         if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
-        return AppInfo(id: path, name: name, url: URL(fileURLWithPath: path), bundleID: Bundle(url: url)?.bundleIdentifier)
+        return AppInfo(id: path, name: name, url: URL(fileURLWithPath: path), bundleID: bundle?.bundleIdentifier)
     }
 
     static func scan() -> [AppInfo] {
@@ -68,12 +73,12 @@ enum AppScanner {
         func add(_ url: URL) {
             let path = url.resolvingSymlinksInPath().path
             guard !hidden.contains(path), seen.insert(path).inserted else { return }
-            if let info = Bundle(url: url)?.infoDictionary,
-               (info["LSUIElement"] as? Bool == true || info["LSUIElement"] as? String == "1"),
-               !path.hasPrefix("/Applications") {
+            let bundle = Bundle(url: url)
+            if !path.hasPrefix("/Applications"), let info = bundle?.infoDictionary,
+               (info["LSUIElement"] as? Bool == true || info["LSUIElement"] as? String == "1") {
                 return // background-only system agents
             }
-            if let app = app(at: url) { result.append(app) }
+            if let app = app(at: url, path: path, bundle: bundle) { result.append(app) }
         }
 
         for root in roots {
@@ -98,39 +103,54 @@ enum AppScanner {
 @MainActor
 final class IconCache {
     static let shared = IconCache()
-    private var cache: [String: NSImage] = [:]
-    private var queued = Set<String>()
-    private let renderQueue = DispatchQueue(label: "Launchpad.icons", qos: .utility)
-
-    /// A 256-pt (512 px) bitmap of the app icon with its drop shadow baked in. Bitmaps with no live
-    /// effects are cheap for the compositor to move, scale and fade at full frame rate.
-    func icon(for path: String) -> NSImage {
-        if let image = cache[path] { return image }
-        let image = Self.render(path)
-        cache[path] = image
-        return image
+    // Observe one path per cell. Finishing a background render should never
+    // invalidate all the other icons on the page.
+    @MainActor @Observable fileprivate final class Slot {
+        var image: NSImage?
+        @ObservationIgnored var operation: Operation?
     }
 
-    /// Renders icons in the background so the first open doesn't stall drawing every page on the main thread.
-    func prewarm(_ paths: [String]) {
-        let todo = paths.filter { cache[$0] == nil && queued.insert($0).inserted }
-        guard !todo.isEmpty else { return }
-        renderQueue.async {
-            for path in todo {
-                let image = Self.render(path)
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        self.queued.remove(path)
-                        if self.cache[path] == nil { self.cache[path] = image }
-                    }
-                }
+    private var slots: [String: Slot] = [:]
+    private let placeholder = NSImage(systemSymbolName: "app.fill", accessibilityDescription: nil) ?? NSImage()
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "Launch.icons"
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    func icon(for path: String) -> NSImage {
+        let slot = request(path)
+        return slot.image ?? placeholder
+    }
+
+    func retainInstalled(_ paths: Set<String>) {
+        for path in slots.keys.filter({ !paths.contains($0) }) {
+            slots.removeValue(forKey: path)?.operation?.cancel()
+        }
+    }
+
+    private func request(_ path: String) -> Slot {
+        if let existing = slots[path] { return existing }
+        let slot = Slot()
+        slots[path] = slot
+        let operation = BlockOperation { [weak slot] in
+            let image = autoreleasepool { Self.render(path) }
+            DispatchQueue.main.async { [weak slot] in
+                slot?.operation = nil
+                slot?.image = image
             }
         }
+        slot.operation = operation
+        queue.addOperation(operation)
+        return slot
     }
 
     nonisolated private static func render(_ path: String) -> NSImage {
         let source = NSWorkspace.shared.icon(forFile: path)
-        let points: CGFloat = 256, scale: CGFloat = 2
+        // Both automatic layout and the icon-size slider top out at 128 pt.
+        let points: CGFloat = 128, scale: CGFloat = 2
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(points * scale), pixelsHigh: Int(points * scale),
                                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -152,7 +172,9 @@ final class IconCache {
     }
 
     func invalidate() {
-        cache.removeAll()
-        queued.removeAll()
+        queue.cancelAllOperations()
+        let old = slots
+        slots.removeAll()
+        for slot in old.values { slot.image = nil }
     }
 }

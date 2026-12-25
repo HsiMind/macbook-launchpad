@@ -29,7 +29,25 @@ let launchpadSpace = "launchpad"
 // MARK: - Drag engine
 
 extension LaunchpadStore {
-    static func frameKey(_ id: String, inFolder: Bool) -> String { (inFolder ? "f:" : "g:") + id }
+
+    /// Derive grid cells on demand instead of observing every icon during a swipe.
+    func cellFrame(_ id: String, inFolder: Bool) -> CGRect? {
+        if inFolder {
+            guard let index = openFolder?.apps.firstIndex(of: id) else { return nil }
+            let local = index - folderPager.page * folderGeometry.columns * folderGeometry.rows
+            let frame = folderGeometry.frame(local: local)
+            return frame.isEmpty ? nil : frame
+        }
+        if let index = index(of: id), let grid = pageGridFrames[index / perPage], !grid.isEmpty {
+            let local = index % perPage
+            let width = grid.width / CGFloat(gridColumns)
+            let height = grid.height / CGFloat(gridRows)
+            return CGRect(x: grid.minX + CGFloat(local % gridColumns) * width,
+                          y: grid.minY + CGFloat(local / gridColumns) * height,
+                          width: width, height: height)
+        }
+        return nil
+    }
 
     /// Center of the icon inside a cell (the label sits below it).
     static func iconCenter(in frame: CGRect, iconSize: CGFloat) -> CGPoint {
@@ -49,7 +67,7 @@ extension LaunchpadStore {
         settleToken += 1
         let inFolder = source != .grid
         dragFolderPage = inFolder ? folderPager.page : nil
-        let frame = cellFrames[Self.frameKey(id, inFolder: inFolder)] ?? CGRect(origin: start, size: .zero)
+        let frame = cellFrame(id, inFolder: inFolder) ?? CGRect(origin: start, size: .zero)
         let center = frame.isEmpty ? start : Self.iconCenter(in: frame, iconSize: iconSize)
         folderTargetID = nil
         pointer.location = start
@@ -131,8 +149,21 @@ extension LaunchpadStore {
                 }
                 return
             }
-            // Targets are grid slots, not icons: the slot under the pointer (empty ones included) is where
-            // the icon will land. Icons only make room once the pointer rests, so you can pick a place first.
+            // Give existing folders priority over gap previews. The pointer may
+            // be near a corner of the dragged icon, so check its center as well.
+            if !current.id.hasPrefix("folder:"), let target = folderDrop(at: point, drag: current) {
+                if folderTargetID == LayoutEntry.folder(target.folder).id { return }
+                clearFolderTarget()
+                let id = LayoutEntry.folder(target.folder).id
+                withAnimation(dragAnimation(0.14)) {
+                    folderTargetID = id
+                    pointer.magnet = target.center
+                }
+                schedule("open:\(id)", after: 0.72) { [weak self] in
+                    self?.enterFolder(target.folder.id, target: id, dragged: current.id)
+                }
+                return
+            }
             guard let slot = slot(at: point) else { cancelPending(); clearFolderTarget(); return }
             let occupant = slot.index < entries.count ? entries[slot.index].id : nil
             guard occupant != current.id else { cancelPending(); clearFolderTarget(); return }
@@ -141,7 +172,7 @@ extension LaunchpadStore {
             let locked = occupant != nil && folderTargetID == occupant
             // A wider exit radius prevents tiny corrections from repeatedly arming the target.
             let radius = min(slot.rect.width, slot.rect.height, current.iconSize * 1.2) * (locked ? 0.48 : 0.36)
-            if let occupant, !current.id.hasPrefix("folder:"),
+            if let occupant, !occupant.hasPrefix("folder:"), !current.id.hasPrefix("folder:"),
                hypot(point.x - center.x, point.y - center.y) <= radius {
                 if locked { return }
                 clearFolderTarget()
@@ -149,19 +180,13 @@ extension LaunchpadStore {
                     guard let self, self.drag?.id == current.id, self.index(of: occupant) == slot.index else { return }
                     withAnimation(self.dragAnimation(0.21)) {
                         self.folderTargetID = occupant
-                        let shift = occupant.hasPrefix("folder:") ? 0 : current.iconSize * 0.22
-                        self.pointer.magnet = CGPoint(x: center.x + shift, y: center.y)
-                    }
-                    if let folder = self.entries[slot.index].folder {
-                        self.schedule("open:\(occupant)", after: 0.42) { [weak self] in
-                            self?.enterFolder(folder.id, target: occupant, dragged: current.id)
-                        }
+                        self.pointer.magnet = CGPoint(x: center.x + current.iconSize * 0.22, y: center.y)
                     }
                 }
             } else {
                 clearFolderTarget()
                 let index = min(slot.index, entries.count - 1)
-                schedule("slot:\(index)", after: 0.15) { [weak self] in
+                schedule("slot:\(index)", after: occupant?.hasPrefix("folder:") == true ? 0.42 : 0.19) { [weak self] in
                     guard let self else { return }
                     withAnimation(self.dragAnimation(0.24)) { self.moveEntry(current.id, toIndex: index) }
                 }
@@ -173,10 +198,26 @@ extension LaunchpadStore {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .spring(duration: duration, bounce: 0.035)
     }
 
+    private func folderDrop(at point: CGPoint, drag: DragState) -> (folder: Folder, center: CGPoint)? {
+        let artwork = CGPoint(x: point.x + drag.grabOffset.width, y: point.y + drag.grabOffset.height)
+        for location in [point, artwork] {
+            guard let hit = slot(at: location), entries.indices.contains(hit.index),
+                  let folder = entries[hit.index].folder else { continue }
+            let center = Self.iconCenter(in: hit.rect, iconSize: drag.iconSize)
+            let margin = folderTargetID == entries[hit.index].id ? 0.49 : 0.42
+            let reach = drag.iconSize * 0.76
+            if abs(location.x - center.x) <= min(hit.rect.width * margin, reach),
+               abs(location.y - center.y) <= min(hit.rect.height * margin, reach) {
+                return (folder, center)
+            }
+        }
+        return nil
+    }
+
     private func enterFolder(_ id: UUID, target: String, dragged: String) {
         guard folderTargetID == target, drag?.id == dragged, drag?.source == .grid,
-              let slot = slot(at: pointer.location), entries.indices.contains(slot.index),
-              entries[slot.index].folder?.id == id, index(of: dragged) != nil else { return }
+              let current = drag, folderDrop(at: pointer.location, drag: current)?.folder.id == id,
+              index(of: dragged) != nil else { return }
         followMouseUntilRelease()
         folderEntryPoint = pointer.location
         withAnimation(dragAnimation(0.32)) {
@@ -198,7 +239,7 @@ extension LaunchpadStore {
         dragFolderPage = nil
         let entering = folderEntryPoint != nil
         folderEntryPoint = nil
-        var landing = cellFrames[Self.frameKey(current.id, inFolder: current.source != .grid)]
+        var landing = cellFrame(current.id, inFolder: current.source != .grid)
         if !entering, case let .folder(id) = current.source, let folder = openFolder, folder.id == id,
            let slot = folderGeometry.slot(at: pointer.location, count: folder.apps.count, page: folderPager.page) {
             // A fast release can precede the delayed reorder preview.
@@ -206,7 +247,7 @@ extension LaunchpadStore {
             landing = slot.rect
         } else if current.source == .grid, let target = folderTargetID {
             pointer.absorbing = true
-            landing = slot(at: pointer.location)?.rect ?? cellFrames[Self.frameKey(target, inFolder: false)]
+            landing = slot(at: pointer.location)?.rect ?? cellFrame(target, inFolder: false)
             withAnimation(dragAnimation(0.25)) { merge(current.id, into: target) }
         } else if current.source == .grid, !entries.isEmpty,
                   let destination = slot(at: pointer.location, clampToPage: crossedPage) {
@@ -219,6 +260,7 @@ extension LaunchpadStore {
         }
         goToPage(currentPage)
         folderTargetID = nil
+        if let origin = dragOrigin { rememberManual(origin.entries) }
         dragOrigin = nil
         save()
 
@@ -336,14 +378,6 @@ extension LaunchpadStore {
 // MARK: - View helpers
 
 extension View {
-    /// Reports this cell's frame so the drag engine can hit-test it.
-    func reportsFrame(_ key: String, to store: LaunchpadStore) -> some View {
-        onGeometryChange(for: CGRect.self) { $0.frame(in: .named(launchpadSpace)) } action: { frame in
-            store.cellFrames[key] = frame
-        }
-        .onDisappear { store.cellFrames[key] = nil }
-    }
-
     /// The drag-to-rearrange gesture shared by grid and folder cells.
     func arrangeGesture(_ store: LaunchpadStore, id: String, source: DragState.Source, iconSize: CGFloat) -> some View {
         gesture(

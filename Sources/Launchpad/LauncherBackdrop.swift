@@ -15,6 +15,7 @@ struct WallpaperTone {
 struct WallpaperFrame: Sendable {
     let image: CGImage
     let brightness: Double
+    let isOpaque: Bool
 }
 
 /// Serialise expensive work and retain only the last rendered still.
@@ -69,7 +70,11 @@ actor WallpaperRenderer {
         } else {
             image = still
         }
-        let frame = WallpaperFrame(image: image, brightness: brightness)
+        // CI's RGBA output always has an alpha channel. Clamping the source
+        // before blur preserves opacity, so check the original thumbnail.
+        let opaque: [CGImageAlphaInfo] = [.none, .noneSkipFirst, .noneSkipLast]
+        let frame = WallpaperFrame(image: image, brightness: brightness,
+                                   isOpaque: opaque.contains(still.alphaInfo))
         cache = (key, frame)
         return frame
     }
@@ -79,10 +84,17 @@ actor WallpaperRenderer {
 final class DesktopWallpaper {
     private var frame: WallpaperFrame?
     var image: CGImage? { frame?.image }
+    var isOpaque: Bool { frame?.isOpaque == true }
     var brightness: Double { frame?.brightness ?? 0.4 }
     private var source: URL?
     private var size: CGSize = .zero
     private let renderer = WallpaperRenderer()
+    private struct Request: Equatable {
+        let url: URL
+        let size: CGSize
+        let blur: Int
+    }
+    private var pending: Request?
     private var load: Task<Void, Never>?
 
     func refresh(for screen: NSScreen) {
@@ -96,13 +108,21 @@ final class DesktopWallpaper {
     }
 
     func updateBlur(_ blur: Int, debounce: Bool = false) {
+        let request = source.flatMap { $0.isFileURL ? Request(url: $0, size: size, blur: blur) : nil }
+        // Opening during the initial render can otherwise discard a decoded
+        // thumbnail and start the same blur again. Recheck mtime after completion.
+        guard pending != request else { return }
         load?.cancel()
-        guard let source, source.isFileURL else { return }
-        load = Task { [size] in
+        pending = request
+        guard let request else { load = nil; return }
+        load = Task {
             if debounce { try? await Task.sleep(for: .milliseconds(90)) }
             guard !Task.isCancelled else { return }
-            let result = await renderer.render(url: source, size: size, blur: blur)
-            guard !Task.isCancelled, frame?.image !== result?.image else { return }
+            let result = await renderer.render(url: request.url, size: request.size, blur: request.blur)
+            guard !Task.isCancelled else { return }
+            pending = nil
+            load = nil
+            guard frame?.image !== result?.image else { return }
             frame = result
         }
     }
@@ -117,11 +137,21 @@ struct LauncherBackdrop: View {
         let prefs = Preferences.shared
         GeometryReader { geo in
             ZStack {
-                Color(red: 0.13, green: 0.16, blue: 0.21)
-                if !reduceTransparency {
-                    LinearGradient(colors: [Color(red: 0.32, green: 0.46, blue: 0.62),
-                                            Color(red: 0.16, green: 0.18, blue: 0.32)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                if reduceTransparency {
+                    Color(red: 0.13, green: 0.16, blue: 0.21)
+                } else {
+                    // Keep the fallback behind the initial fade, then remove
+                    // it entirely for opaque wallpapers. Transparent PNGs
+                    // still need this layer under their translucent pixels.
+                    if !wallpaper.isOpaque {
+                        LinearGradient(colors: [Color(red: 0.32, green: 0.46, blue: 0.62),
+                                                Color(red: 0.16, green: 0.18, blue: 0.32)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                            .zIndex(-1)
+                            .transition(reduceMotion ? .identity : .asymmetric(
+                                insertion: .identity,
+                                removal: .opacity.animation(.linear(duration: 0).delay(0.16))))
+                    }
                     if let image = wallpaper.image {
                         Image(decorative: image, scale: 1)
                             .resizable()

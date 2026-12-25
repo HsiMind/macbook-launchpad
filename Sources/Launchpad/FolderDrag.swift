@@ -16,10 +16,15 @@ struct FolderDragGeometry {
         let col = min(columns - 1, max(0, Int((point.x - left) / cell.width)))
         let row = min(rows - 1, max(0, Int((point.y - viewport.minY) / cell.height)))
         let local = min(count - start - 1, row * columns + col)
-        let rect = CGRect(x: left + CGFloat(local % columns) * cell.width,
-                          y: viewport.minY + CGFloat(local / columns) * cell.height,
-                          width: cell.width, height: cell.height)
-        return (start + local, rect)
+        return (start + local, frame(local: local))
+    }
+
+    func frame(local: Int) -> CGRect {
+        guard columns > 0, rows > 0, local >= 0, local < columns * rows, !viewport.isEmpty else { return .zero }
+        let left = viewport.midX - CGFloat(columns) * cell.width / 2
+        return CGRect(x: left + CGFloat(local % columns) * cell.width,
+                      y: viewport.minY + CGFloat(local / columns) * cell.height,
+                      width: cell.width, height: cell.height)
     }
 
     func edge(at point: CGPoint, page: Int, count: Int) -> Int {
@@ -85,16 +90,20 @@ struct FolderPages<Content: View>: View {
     let rows: Int
     let cell: CGSize
     @ViewBuilder let content: (String) -> Content
+    @State private var neighborsReady = false
 
     var body: some View {
         let capacity = max(1, columns * rows)
         let count = max(1, (folder.apps.count + capacity - 1) / capacity)
         let page = min(pager.page, count - 1)
+        // Defer offscreen cells until the first panel layout has completed.
+        // An immediate swipe or drag always gets both neighboring pages.
+        let radius = neighborsReady || pager.offset != 0 || store.drag != nil ? 1 : 0
         let width = cell.width * CGFloat(columns)
         let height = cell.height * CGFloat(rows)
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                ForEach(max(0, page - 1)...min(count - 1, page + 1), id: \.self) { index in
+                ForEach(max(0, page - radius)...min(count - 1, page + radius), id: \.self) { index in
                     let start = index * capacity
                     let end = min(folder.apps.count, start + capacity)
                     LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell.width), spacing: 0), count: columns), spacing: 0) {
@@ -129,6 +138,11 @@ struct FolderPages<Content: View>: View {
                     }
                 }
             }
+        }
+        .task(id: count) {
+            guard count > 1 else { return }
+            try? await Task.sleep(for: .milliseconds(50))
+            if !Task.isCancelled { neighborsReady = true }
         }
         .onChange(of: [CGFloat(count), CGFloat(columns), CGFloat(rows), cell.width, cell.height], initial: true) {
             configurePages(count: count, width: width)

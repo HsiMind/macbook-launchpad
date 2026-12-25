@@ -25,11 +25,10 @@ import Testing
     let store = LaunchpadStore(persistsLayout: false)
     let folder = Folder(id: UUID(), name: "Preview", apps: (0..<40).map(String.init))
     store.showLayout([.folder(folder)])
-    let key = LaunchpadStore.frameKey(LayoutEntry.folder(folder).id, inFolder: false)
     let frame = CGRect(x: 120, y: 80, width: 180, height: 140)
-    store.cellFrames[key] = frame
+    store.pageGridFrames[0] = CGRect(x: 120, y: 80, width: 1260, height: 700)
     store.openFolderID = folder.id
-    store.cellFrames[key] = .zero
+    store.pageGridFrames[0] = .zero
     #expect(store.folderSourceFrame == frame)
     let old = store.folderPager
     old.configure(count: 3, width: 900)

@@ -85,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.observeLanguage()
+                self.store.localizeCategories()
                 NSApp.mainMenu = self.makeMenu()
                 self.settingsWindow?.title = L("Launch Settings")
             }

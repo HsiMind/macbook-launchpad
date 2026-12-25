@@ -102,3 +102,22 @@ import Testing
     #expect(Set(store.entries) == Set(original))
     #expect(store.mouseFollower == nil)
 }
+
+@MainActor @Test func quickDropAtFolderCornerDoesNotReorder() {
+    let folder = Folder(id: UUID(), name: "游戏", apps: ["B", "C"])
+    let store = hoverStore(.folder(folder))
+    store.updateDrag(to: CGPoint(x: 339, y: 177))
+    store.endDrag()
+    #expect(store.entries.first?.folder?.apps == ["B", "C", "A"])
+    #expect(store.index(of: "A") == nil)
+}
+
+@MainActor @Test func artworkOverlapAcceptsOffCenterGrab() {
+    let folder = Folder(id: UUID(), name: "游戏", apps: ["B", "C"])
+    let store = hoverStore(.folder(folder))
+    store.drag?.grabOffset = CGSize(width: -32, height: 0)
+    store.updateDrag(to: CGPoint(x: 359, y: 140))
+    store.endDrag()
+    #expect(store.entries.first?.folder?.apps == ["B", "C", "A"])
+    #expect(store.index(of: "A") == nil)
+}

@@ -1,5 +1,72 @@
 import SwiftUI
 
+struct OrganizeControls: View {
+    let store: LaunchpadStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var nothingToOrganize = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button {
+                nothingToOrganize = false
+                Task { @MainActor in
+                    let changed = await store.smartOrganize()
+                    nothingToOrganize = !changed
+                }
+            } label: {
+                ZStack {
+                    if store.isOrganizing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "wand.and.sparkles")
+                            .font(.system(size: 16, weight: .medium))
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .contentShape(Rectangle())
+            }
+            .help(L("Smart Organize"))
+            .accessibilityLabel(L("Smart Organize"))
+            Divider().frame(height: 16)
+            Button {
+                nothingToOrganize = false
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    store.showingOrganizer = true
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 28, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .help(L("Preview and Customize…"))
+            .accessibilityLabel(L("Preview and Customize…"))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white.opacity(0.9))
+        .launchpadGlass(.regular.interactive(), in: .capsule)
+        .disabled(store.isOrganizing || store.drag != nil)
+        .overlay(alignment: .top) {
+            if nothingToOrganize {
+                Text(L("No apps to organize"))
+                    .font(.callout)
+                    .fixedSize()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .launchpadGlass(.regular, in: .capsule)
+                    .environment(\.colorScheme, .dark)
+                    .offset(y: 46)
+                    .allowsHitTesting(false)
+                    .task {
+                        try? await Task.sleep(for: .seconds(2))
+                        guard !Task.isCancelled else { return }
+                        nothingToOrganize = false
+                    }
+            }
+        }
+    }
+}
+
 /// Only the preview changes until the user confirms.
 struct OrganizeOverlay: View {
     let store: LaunchpadStore
@@ -21,7 +88,13 @@ struct OrganizeOverlay: View {
     var body: some View {
         let ready = loadedScope == keepExisting
         let folders = chosen
-        let invalid = folders.contains { $0.apps.count < 2 || $0.name.isEmpty }
+        let invalid = folders.contains { folder in
+            if folder.name.isEmpty { return true }
+            if folder.apps.count >= 2 { return false }
+            return !keepExisting || !store.entries.contains {
+                $0.folder?.name.localizedCaseInsensitiveCompare(folder.name) == .orderedSame
+            }
+        }
         let allSelected = selected.count == plan.reduce(0) { $0 + $1.apps.count }
         ZStack {
             Color.black.opacity(0.2)
@@ -52,7 +125,7 @@ struct OrganizeOverlay: View {
                     ProgressView(L("Grouping apps…"))
                         .frame(maxWidth: .infinity, minHeight: 120)
                 } else if plan.isEmpty {
-                    Text(L("No groups of two or more apps found."))
+                    Text(L("No apps to organize"))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 120)
                 } else {
@@ -68,7 +141,7 @@ struct OrganizeOverlay: View {
 
                 HStack {
                     if ready && !folders.isEmpty {
-                        Text(invalid ? L("Name each folder and select at least two apps.") :
+                        Text(invalid ? L("Name each folder. New folders need at least two apps.") :
                             LF("%@ apps selected · Undo available", String(selected.count)))
                             .foregroundStyle(invalid ? Color.orange : Color.secondary)
                             .font(.callout)
@@ -98,13 +171,9 @@ struct OrganizeOverlay: View {
     }
 
     private func rebuild(keeping: Bool) async {
-        let candidates = keeping ? store.looseApps : Array(store.apps.values)
-        let worker = Task.detached(priority: .userInitiated) { Organizer.plan(for: candidates) }
-        let proposals = await withTaskCancellationHandler {
-            await worker.value
-        } onCancel: { worker.cancel() }
+        let proposals = await store.organizationPlan(keeping: keeping)
         guard !Task.isCancelled, keeping == keepExisting else { return }
-        plan = proposals.map { Folder(id: $0.id, name: L($0.name), apps: $0.apps) }
+        plan = proposals
         selected = Set(plan.flatMap(\.apps))
         loadedScope = keeping
     }
@@ -231,13 +300,14 @@ struct AddAppsPicker: View {
 /// Shown briefly after organizing, with an Undo button.
 struct UndoToast: View {
     let store: LaunchpadStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 14) {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
             Text(L("Apps organized into folders"))
             Button(L("Undo")) {
-                withAnimation(.spring(duration: 0.4)) { store.undoOrganization() }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { store.undoOrganization() }
             }
             .buttonStyle(.glass)
         }

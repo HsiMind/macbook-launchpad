@@ -3,7 +3,7 @@ import ServiceManagement
 import Carbon.HIToolbox
 
 struct SettingsView: View {
-    let store: LaunchpadStore
+    @Bindable var store: LaunchpadStore
     let hotKey: HotKey
     @Bindable private var prefs = Preferences.shared
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -36,6 +36,7 @@ struct SettingsView: View {
             }
 
             Section(L("Layout")) {
+                Toggle(L("Automatically categorize new apps"), isOn: $store.autoCategorize)
                 Button(store.didImportLegacyLayout ? L("Layout imported from Launchpad") : L("Import Layout from Launchpad…")) {
                     confirmImport()
                 }
